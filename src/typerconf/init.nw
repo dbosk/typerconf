@@ -1170,20 +1170,23 @@ when the command finally runs.
 Reading is a function rather than a chunk, since the command and its path 
 completion (\cref{CompletePath}) both need it.
 
-A file that is not valid JSON is treated as empty, as before.
-Write back stays off in that case, since [[.read_config]] raises before 
-enabling it, so the corrupted file is not overwritten.
+A file that is not valid JSON makes [[.read_config]] raise, and we let it.
+Up to version~2 the command treated such a file as empty: reading showed 
+nothing, and setting appeared to succeed, but write back was never enabled, 
+so the value was silently lost.
+Now the caller decides: the command reports the error 
+(\cref{ConfigCmdErrors}), the completion offers nothing.
 <<helper functions>>=
 def load_command_config(conf_path: str = None) -> Config:
   """
   Returns the config that the config command works on, with write back: read 
   from `conf_path`, or from the default config file if `conf_path` is None.
+
+  Raises the errors of `Config.read_config`, e.g. ValueError for a file that 
+  is not valid JSON.
   """
   conf = Config()
-  try:
-    conf.read_config(conf_path, writeback=True)
-  except ValueError:
-    pass
+  conf.read_config(conf_path, writeback=True)
   return conf
 @
 
@@ -1196,15 +1199,121 @@ def config_cmd(path: Annotated[str, path_arg] = "",
   """
   <<[[config]] command doc>>
   """
-  conf = load_command_config(conf_path)
+  <<load [[conf]] or exit with an error>>
   if values:
     <<change [[values]] to non-list if one-element list>>
     <<if [[values]] is empty string, replace it with [[None]]>>
-    conf.set(path, values)
+    <<set [[values]] at [[path]] or exit with an error>>
   else:
-    print_config(conf.get(path), path)
+    <<print the config at [[path]] or exit with an error>>
 <<[[config]] command doc>>=
 Reads values from or writes values to the config.
+@
+
+\subsubsection{Errors in the command}\label{ConfigCmdErrors}
+
+A mistyped key is an ordinary user error, not a bug in the program, so the 
+command should say what is wrong in one line instead of showing a traceback.
+We still exit with status 1, so that scripts can detect the failure.
+We handle this here, in the command, not in [[Config.get]]: library callers 
+rely on [[.get]] raising [[KeyError]] (nytid, for one, takes it to mean 
+\enquote{use the fallback value}).
+
+The same [[config_cmd]] serves Typer and [[argparse]], so we exit with 
+[[sys.exit]].
+Typer's own [[typer.Exit]] would do under Typer, but under [[argparse]] 
+nothing catches it and we would be back to a traceback.
+<<helper functions>>=
+def config_error(message: str):
+  """
+  Prints `message` as an error of the config command on stderr and exits with 
+  status 1.
+  """
+  print(f"config: {message}", file=sys.stderr)
+  sys.exit(1)
+@
+
+There are three places where the command can fail.
+Reading the file fails when it is not valid JSON, when part of its path is a 
+file, or when we may not read it.
+The messages of those exceptions already name the file.
+<<load [[conf]] or exit with an error>>=
+try:
+  conf = load_command_config(conf_path)
+except (ValueError, OSError) as err:
+  config_error(err)
+@
+
+Reading a value fails when the key does not exist.
+The message of [[.get]] names only the first missing part, the user wants to 
+see the path they typed.
+<<print the config at [[path]] or exit with an error>>=
+try:
+  value = conf.get(path)
+except KeyError:
+  config_error(f"no such key: {path}")
+print_config(value, path)
+@
+
+Setting a value fails when the path goes through a list index that does not 
+exist, since [[.set]] can create missing dictionary keys but not list 
+entries.
+Here the reason is not obvious from the path, so we keep the message of 
+[[.set]].
+The file is unchanged, since [[.set]] raises before it writes back.
+<<set [[values]] at [[path]] or exit with an error>>=
+try:
+  conf.set(path, values)
+except KeyError as err:
+  config_error(f"cannot set {path}: {err.args[0]}")
+@
+
+Let's verify that both commands print one line on stderr and exit with 
+status 1, for a missing section and for a missing key in a section that 
+exists.
+Typer's [[CliRunner]] keeps stderr apart from stdout, so we can check that 
+no traceback reaches the user.
+<<test functions>>=
+def test_config_cmd_missing_key(isolated_conf_file, capsys):
+  isolated_conf_file.write_text(json.dumps({"a": {"b": 1}}))
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  parser = argparse.ArgumentParser()
+  add_config_cmd(parser.add_subparsers())
+
+  for path in ["no.such.key", "a.nope"]:
+    result = runner.invoke(cli, [path])
+    assert result.exit_code == 1
+    assert result.stderr == f"config: no such key: {path}\n"
+    assert "Traceback" not in result.output
+
+    args = parser.parse_args(["config", path])
+    with pytest.raises(SystemExit) as exit_info:
+      args.func(args)
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().err == f"config: no such key: {path}\n"
+@
+
+Setting through a missing list index fails the same way, and leaves the file 
+as it was.
+So does a file that is not valid JSON, which up to version~2 silently 
+swallowed the value.
+<<test functions>>=
+def test_config_cmd_set_errors(isolated_conf_file):
+  cli = typer.Typer()
+  add_config_cmd(cli)
+
+  isolated_conf_file.write_text(json.dumps({"l": [1]}))
+  result = runner.invoke(cli, ["l.5", "--set", "x"])
+  assert result.exit_code == 1
+  assert result.stderr.startswith("config: cannot set l.5: ")
+  assert json.loads(isolated_conf_file.read_text()) == {"l": [1]}
+
+  isolated_conf_file.write_text("")
+  result = runner.invoke(cli, ["x", "--set", "y"])
+  assert result.exit_code == 1
+  assert "could not be decoded" in result.stderr
+  assert isolated_conf_file.read_text() == ""
 @
 
 If the user supplies only one argument on the command line, we don't want it to 
@@ -1354,8 +1463,7 @@ assert "courses" not in result.stdout
 
 Let's also test it with the non-default config.
 The file starts as an empty JSON object: an empty file is not valid JSON, so 
-the command would refuse to write back to it (see 
-[[load_command_config]]).
+the command would refuse to work on it (\cref{ConfigCmdErrors}).
 <<test functions>>=
 def test_cli_not_default_conf(tmp_path):
   tmp_conf = tmp_path / "other.json"
