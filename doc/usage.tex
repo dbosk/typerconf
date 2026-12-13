@@ -39,6 +39,10 @@ will set the configuration value at the path, whereas
   nytid config courses.datintro22.schedule.url
 \end{minted}
 will return it.
+The values given to \texttt{--set} are stored as strings; more than one 
+value (\texttt{-s a -s b}) makes a list, and an empty string removes the 
+entry.
+A key that doesn't exist gives a one-line error and exit status~1.
 
 We can do this with both \texttt{typer} (and \texttt{click}) and \texttt{argparse}.
 With \texttt{typer}:
@@ -73,6 +77,37 @@ import typerconf as config
 url = config.get("courses.datintro22.schedule.url")
 \end{minted}
 
+\subsubsection{Where the config file is}
+
+By default the config file is \texttt{config.json} in the application's 
+config directory, as \texttt{platformdirs} gives it for the program name, 
+for instance \mintinline{bash}{~/.config/nytid/config.json} on Linux.
+The file is resolved each time it is read or written, from the first of these 
+that is set:
+\begin{enumerate}
+\item the file the program gave to \mintinline{python}{config.set_conf_file};
+\item the file named by the environment variable 
+\mintinline{bash}{TYPERCONF_FILE};
+\item \texttt{config.json} in the directory for the program name, or the 
+name the program gave to \mintinline{python}{config.set_app_name}.
+\end{enumerate}
+\begin{minted}{python}
+import typerconf as config
+
+config.set_app_name("nytid")            # not the name of a wrapper script
+config.set_conf_file(home / "config.json")  # e.g. from the program's option
+\end{minted}
+The environment variable is meant for whoever runs the program, notably a 
+test suite, which should never touch the user's real file:
+\begin{minted}{python}
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+  monkeypatch.setenv("TYPERCONF_FILE", str(tmp_path / "config.json"))
+\end{minted}
+
+The file is written atomically, readable only by its owner, and under a lock, 
+so that a failed write or two programs writing at once cannot lose settings.
+
 \subsubsection{Without the CLI}\label{ConfigUsage}
 
 We can also use it without the CLI and application features.
@@ -80,6 +115,7 @@ Then it's the \texttt{typerconf.Config} class that is of interest.
 
 Let's assume that we have the structure from above (\cref{ConfigStructure}) in 
 the file \mintinline{bash}{~/.config/app.config}.
+Python does not expand the \texttt{\textasciitilde}, so we do.
 Consider the following code.
 \begin{minted}[mathescape]{python}
 defaults = {
@@ -90,7 +126,8 @@ defaults = {
   }
 }
 
-conf = Config(json_data=defaults, conf_file="~/.config/app.config")
+conf_file = os.path.expanduser("~/.config/app.config")
+conf = Config(json_data=defaults, conf_file=conf_file)
 
 print(f"datintro22 root directory = {conf.get('courses.datintro22.root')}")
 print(f"datintro22 schedule = {conf.get('courses.datintro22.schedule')}")
@@ -102,7 +139,7 @@ We note that the construction of \mintinline{python}{conf} above, can be
 replaced by the equivalent
 \begin{minted}[linenos=false]{python}
 conf = Config(defaults)
-conf.read_config("~/.config/app.config", writeback=True)
+conf.read_config(conf_file, writeback=True)
 \end{minted}
 The meaning of \mintinline{python}{writeback} is that whenever we change the 
 config, it will automatically be written back to the file from which it was 
@@ -112,7 +149,7 @@ It's disabled by default for the method \mintinline{python}{conf.read_config},
 but we can turn it on by passing the \mintinline{python}{writeback=True}.
 
 We can change the config by using the \mintinline{python}{conf.set} method.
-\begin{minted}[firstnumber=13]{python}
+\begin{minted}[firstnumber=14]{python}
 conf.set("courses.datintro22.root", "/home/dbosk/...")
 \end{minted}
 That would change the root that we got from the default config.

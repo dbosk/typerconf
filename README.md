@@ -42,7 +42,10 @@ will set the configuration value at the path, whereas
   nytid config courses.datintro22.schedule.url
 ```
 
-will return it.
+will return it. The values given to `--set` are stored as strings; more
+than one value (`-s a -s b`) makes a list, and an empty string removes
+the entry. A key that doesn't exist gives a one-line error and exit
+status 1.
 
 We can do this with both `typer` (and `click`) and `argparse`. With
 `typer`:
@@ -80,15 +83,49 @@ import typerconf as config
 url = config.get("courses.datintro22.schedule.url")
 ```
 
-### Without the CLI
+### Where the config file is
+
+By default the config file is `config.json` in the application's config
+directory, as `platformdirs` gives it for the program name, for instance
+`~/.config/nytid/config.json`{.bash} on Linux. The file is resolved each
+time it is read or written, from the first of these that is set:
+
+1.  the file the program gave to `config.set_conf_file`{.python};
+
+2.  the file named by the environment variable `TYPERCONF_FILE`{.bash};
+
+3.  `config.json` in the directory for the program name, or the name the
+    program gave to `config.set_app_name`{.python}.
+
+``` python
+import typerconf as config
+
+config.set_app_name("nytid")            # not the name of a wrapper script
+config.set_conf_file(home / "config.json")  # e.g. from the program's option
+```
+
+The environment variable is meant for whoever runs the program, notably
+a test suite, which should never touch the user's real file:
+
+``` python
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+  monkeypatch.setenv("TYPERCONF_FILE", str(tmp_path / "config.json"))
+```
+
+The file is written atomically, readable only by its owner, and under a
+lock, so that a failed write or two programs writing at once cannot lose
+settings.
+
+### Without the CLI {#ConfigUsage}
 
 We can also use it without the CLI and application features. Then it's
 the `typerconf.Config` class that is of interest.
 
 Let's assume that we have the structure from above
-([\[ConfigStructure\]](#ConfigStructure){reference-type="ref"
+([\[ConfigStructure\]](#ConfigStructure){reference-type="ref+label"
 reference="ConfigStructure"}) in the file `~/.config/app.config`{.bash}.
-Consider the following code.
+Python does not expand the `~`, so we do. Consider the following code.
 
 ```python mathescape=""
 defaults = {
@@ -99,7 +136,8 @@ defaults = {
   }
 }
 
-conf = Config(json_data=defaults, conf_file="~/.config/app.config")
+conf_file = os.path.expanduser("~/.config/app.config")
+conf = Config(json_data=defaults, conf_file=conf_file)
 
 print(f"datintro22 root directory = {conf.get('courses.datintro22.root')}")
 print(f"datintro22 schedule = {conf.get('courses.datintro22.schedule')}")
@@ -113,7 +151,7 @@ by the equivalent
 
 ```python linenos="false"
 conf = Config(defaults)
-conf.read_config("~/.config/app.config", writeback=True)
+conf.read_config(conf_file, writeback=True)
 ```
 
 The meaning of `writeback`{.python} is that whenever we change the
@@ -125,7 +163,7 @@ constructor. It's disabled by default for the method
 
 We can change the config by using the `conf.set`{.python} method.
 
-```python startFrom="13"
+```python startFrom="14"
 conf.set("courses.datintro22.root", "/home/dbosk/...")
 ```
 
