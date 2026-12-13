@@ -1100,8 +1100,8 @@ def get(path: str = "") -> typing.Any:
   """
   Returns the value stored at `path` in the config.
 
-  By default, `path = ""`, which returns the entire configuration as a Config 
-  object.
+  By default, `path = ""`, which returns the entire configuration (as a 
+  dictionary).
   """
   conf = Config()
   conf.read_config()
@@ -1109,8 +1109,8 @@ def get(path: str = "") -> typing.Any:
 
 def set(path: str, value: typing.Any):
   """
-  Sets `value` at `path` in the config. `value` will be interpreted as JSON, if 
-  conversion to JSON fails, it will be used as is.
+  Sets `value` at `path` in the config. `value` is stored as it is, so it must 
+  be something JSON can represent (str, int, float, bool, list, dict).
 
   If `value` is `None`, the entry referenced by `path` will be deleted, if it 
   exists.
@@ -1368,13 +1368,24 @@ path_arg = typer.Argument(help=<<[[config]] path arg doc>>,
 "Path in config, e.g. 'courses.datintro22'. "
 "Empty string is root of config. Defaults to "
 "the empty string."
+@
+
+The values from the command line are stored as the strings the user typed.
+Up to version~2 the help said that they were treated as JSON if possible, 
+which they never were.
+We keep the strings rather than parsing: parsing would change what existing 
+commands store ([[-s 2024]] would become a number, [[-s true]] a Boolean, 
+[[-s null]] a deletion), and the programs reading those values expect 
+strings.
+A program that wants typed values from the command line knows which type it 
+wants, and should convert when it reads the value.
 <<argument definitions for [[config_cmd]]>>=
 value_arg = typer.Option("-s", "--set",
                          help=<<[[config]] value arg doc>>)
 <<[[config]] value arg doc>>=
-"Values to store. "
+"Values to store, as strings. "
 "More than one value makes a list. "
-"Values are treated as JSON if possible."
+"An empty string removes the entry."
 @ This completes what we must do for Typer.
 
 We also want to add the arguments to the subparser.
@@ -1405,6 +1416,32 @@ def config_argparse(args: argparse.Namespace):
 @
 
 \subsection{Testing the config command}
+
+First, the values: a number on the command line is stored as a string, and 
+the help says so, for both commands.
+<<test functions>>=
+def test_config_cmd_stores_strings(isolated_conf_file):
+  cli = typer.Typer()
+  add_config_cmd(cli)
+
+  result = runner.invoke(cli, ["n", "--set", "5"])
+  assert result.exit_code == 0
+  result = runner.invoke(cli, ["l", "-s", "1", "-s", "[2]"])
+  assert result.exit_code == 0
+  assert json.loads(isolated_conf_file.read_text()) == \
+    {"n": "5", "l": ["1", "[2]"]}
+
+  help_text = runner.invoke(cli, ["--help"]).output
+  assert "as strings" in help_text
+  assert "JSON" not in help_text
+
+  parser = argparse.ArgumentParser()
+  subparsers = parser.add_subparsers()
+  add_config_cmd(subparsers)
+  help_text = subparsers.choices["config"].format_help()
+  assert "as strings" in help_text
+  assert "JSON" not in help_text
+@
 
 Now let's start by testing the [[argparse]] version.
 We only test the parsing.
