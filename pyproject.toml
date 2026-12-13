@@ -35,6 +35,7 @@ packages = [{include = "typerconf", from = "src"}]
 python = "^3.10"
 typer = ">=0.25.1"
 platformdirs = "^4.9.6"
+filelock = ">=3.12"
 
 [tool.poetry.group.dev.dependencies]
 pytest = {version = "^9.0.2", python = "^3.10"}

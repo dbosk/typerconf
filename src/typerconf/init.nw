@@ -6,12 +6,15 @@ The base structure is standard.
 
 import platformdirs
 import argparse
+import contextlib
+import filelock
 import io
 import json
 import logging
 import os
 import pathlib
 import sys
+import tempfile
 import typer
 import typing
 from typing import Annotated
@@ -394,6 +397,8 @@ def test_get_path_int():
 
 The set method is analogous to the get method, just it's inverse of sorts.
 However, it has a write back feature that we will discuss in \cref{writeback}.
+So the work in memory is done by the private method [[__set_value]], and 
+[[.set]] wraps it in the write back.
 <<Config methods for get and set>>=
 def set(self, path: str, value: typing.Any):
   """
@@ -415,8 +420,10 @@ def set(self, path: str, value: typing.Any):
 
   <<set writeback doc>>
   """
+  <<set value, with write back if enabled>>
+
+def __set_value(self, path: str, value: typing.Any):
   <<set value at path>>
-  <<set writeback code>>
 @
 
 To set a value is a bit more complex.
@@ -904,29 +911,153 @@ json.dump(self.__data, conf_file)
 @
 
 Now, how do we open the file?
-We want to create the file if it doesn't exist.
-Here it's important to use the [[os.makedirs]] (not [[os.mkdir]]) to create the 
-entire hierarchy of parent directories too, if they don't exist.
-We don't need any error handling for writing though, because all errors are 
-fatal, we can't recover from any of the possible errors.
-<<open and write the config file>>=
-conf_dir = os.path.dirname(conf_file)
-if conf_dir and not os.path.isdir(conf_dir):
-  os.makedirs(conf_dir)
+Tools on [[typerconf]] keep tokens and other credentials in their config, and 
+several processes may write the same file, so we must be careful.
+Up to version~2 we simply opened the file for writing.
+That had three problems:
+\begin{description}
+\item[A failed write destroyed the config.]
+Opening for writing truncates the file at once, so a crash, a full disk or a 
+value that JSON cannot represent left a truncated or empty config behind.
+\item[The file's permissions came from the umask.]
+With the common umask 0002 a new config was readable by the user's group, 
+credentials included.
+\item[Concurrent writers lost settings.]
+Each process wrote its whole in-memory copy, so of two processes setting 
+different values at the same time, one value was lost.
+\end{description}
+The first two we solve here, the third in \cref{writeback}, where the 
+read-modify-write happens.
 
-with open(conf_file, "w") as conf_file:
-  <<write the data from [[self.__data]]>>
+We write the new contents to a temporary file in the same directory, and 
+then move it over the config file with [[os.replace]].
+The Python documentation states that a successful [[os.replace]] is atomic, 
+a POSIX requirement~\cite{PythonOs}: a reader sees either the old file or 
+the complete new one, and a write that fails halfway leaves the old file as 
+it was.
+The temporary file must be in the same directory, since a rename cannot move 
+a file to another file system.
+We create it with [[tempfile.mkstemp]], which makes the file readable and 
+writable only by the creating user~\cite{PythonTempfile}; thus the config 
+gets mode 0600 whatever the umask, even when it replaces an existing file 
+that was readable by others.
+A new directory gets mode 0700 for the same reason.
+Here it's important to use the [[os.makedirs]] (not [[os.mkdir]]) to create 
+the entire hierarchy of parent directories too, if they don't exist; only the 
+last one gets mode 0700, but that is the application's own directory.
+
+Replacing has two pitfalls.
+If the config file is a symbolic link, as dotfile managers make them, the 
+rename would replace the link by a regular file; so we write to the file the 
+link points to, as [[os.path.realpath]] resolves it.
+If the path exists but is not a regular file, like [[/dev/null]] or a named 
+pipe, we must not replace it at all, so then we write in place as before.
+<<open and write the config file>>=
+conf_path = os.path.realpath(conf_file)
+conf_dir = os.path.dirname(conf_path)
+if not os.path.isdir(conf_dir):
+  os.makedirs(conf_dir, mode=0o700)
+
+if os.path.exists(conf_path) and not os.path.isfile(conf_path):
+  with open(conf_path, "w") as conf_file:
+    <<write the data from [[self.__data]]>>
+else:
+  <<write to a temporary file and replace [[conf_path]] by it>>
+@
+
+The data must be on disk before the rename makes it the config, hence the 
+[[os.fsync]].
+Whatever goes wrong before the rename, including an interrupt, we remove the 
+temporary file and let the exception through; the config file is untouched.
+<<write to a temporary file and replace [[conf_path]] by it>>=
+fd, tmp_path = tempfile.mkstemp(dir=conf_dir,
+                                prefix=f".{os.path.basename(conf_path)}.",
+                                suffix=".tmp")
+try:
+  with os.fdopen(fd, "w") as conf_file:
+    <<write the data from [[self.__data]]>>
+    conf_file.flush()
+    os.fsync(conf_file.fileno())
+  os.replace(tmp_path, conf_path)
+except BaseException:
+  with contextlib.suppress(FileNotFoundError):
+    os.unlink(tmp_path)
+  raise
 @
 
 Let's test this.
+Writing to [[/dev/null]] checks the paths that are not regular files: it 
+must still work, and [[/dev/null]] must remain a device.
 <<test functions>>=
 def test_write_config():
   conf = Config(test_data)
   conf.write_config("/dev/null")
+  assert not os.path.isfile("/dev/null")
   with open("/dev/null", "w") as conf_file:
     conf.write_config(conf_file)
   with open(os.open("/dev/null", os.O_WRONLY), "w") as conf_file:
     conf.write_config(conf_file)
+@
+
+The permissions must not depend on the umask.
+We set the umask that made version~2 write group-readable files, and check 
+both a new file in a new directory and an existing file that was readable 
+by others.
+<<test functions>>=
+def test_write_config_permissions(tmp_path):
+  new_file = tmp_path / "new" / "config.json"
+  old_file = tmp_path / "old.json"
+  old_file.write_text("{}")
+  old_file.chmod(0o664)
+
+  old_umask = os.umask(0o002)
+  try:
+    Config({"token": "secret"}).write_config(new_file)
+    Config({"token": "secret"}).write_config(old_file)
+  finally:
+    os.umask(old_umask)
+
+  assert stat.S_IMODE(new_file.stat().st_mode) == 0o600
+  assert stat.S_IMODE(new_file.parent.stat().st_mode) == 0o700
+  assert stat.S_IMODE(old_file.stat().st_mode) == 0o600
+<<test imports>>=
+import stat
+@
+
+A write that fails must leave the old file as it was, and no temporary 
+file behind.
+A value that JSON cannot represent makes [[json.dump]] fail after it has 
+written part of the data, which is exactly the case that used to leave a 
+truncated config.
+<<test functions>>=
+def test_failed_write_keeps_old_file(tmp_path):
+  conf_file = tmp_path / "config.json"
+  conf_file.write_text(json.dumps({"keep": {"this": 1}}))
+  old_contents = conf_file.read_bytes()
+
+  conf = Config(conf_file=str(conf_file))
+  with pytest.raises(TypeError):
+    conf.set("keep.that", object())
+
+  assert conf_file.read_bytes() == old_contents
+  assert sorted(path.name for path in tmp_path.iterdir()) == \
+    ["config.json", "config.json.lock"]
+@
+
+A config that is a symbolic link stays a link, and the file it points to 
+gets the new contents.
+<<test functions>>=
+def test_write_config_through_symlink(tmp_path):
+  target = tmp_path / "dotfiles" / "config.json"
+  target.parent.mkdir()
+  target.write_text("{}")
+  link = tmp_path / "config.json"
+  link.symlink_to(target)
+
+  Config(conf_file=str(link)).set("a", "b")
+
+  assert link.is_symlink()
+  assert json.loads(target.read_text()) == {"a": "b"}
 @
 
 Writing to the config file can also yield errors.
@@ -1007,10 +1138,91 @@ We also want the corresponding write call in the [[.set]] method to actually
 write back the config to file when it has successfully updated the config.
 <<set writeback doc>>=
 If write back is set (see `.__init__` and `.read_config`), a successful set 
-will also update the original config file.
-<<set writeback code>>=
-if self.__conf_file:
+will also update the original config file. The update holds a lock on the 
+file and first merges in what other processes have written since we read it.
+@
+
+Writing back is a read-modify-write of the whole file, and several processes 
+may do it at once: two invocations of a command, or a long-running program 
+and a [[config]] command.
+Up to version~2 each process wrote its own in-memory copy, so the value set 
+by the other process since we read the file was lost.
+So we take a lock on the file, merge in its current contents (as 
+[[.read_config]] does, \cref{ConfigFile}), set the value and write, and only 
+then release the lock.
+The merge is why the lock is needed for correctness, not only the atomic 
+replace: without it the replace would be atomic, but of an outdated copy.
+
+The merge has a known limit.
+It adds and updates, it never removes, so a key that another process removed 
+can come back from our copy in memory.
+Removals are rare and done by hand, so we accept that rather than drop the 
+in-memory data, which may hold defaults given to the constructor 
+(\cref{ConfigUsage}) that are meant to be written.
+<<set value, with write back if enabled>>=
+if not self.__conf_file:
+  self.__set_value(path, value)
+  return
+
+with config_file_lock(self.__conf_file):
+  self.read_config(self.__conf_file)
+  self.__set_value(path, value)
   self.write_config(self.__conf_file)
+@
+
+To test this we need real concurrency, so we start separate Python 
+processes.
+Each process keeps one [[Config]] with write back, the way a long-running 
+program does, and sets keys of its own, many times.
+If a process wrote its outdated copy, or two processes interleaved their 
+read and write, keys of the other process would be missing in the end.
+<<test functions>>=
+def test_concurrent_writers_keep_all_keys(tmp_path):
+  conf_file = tmp_path / "config.json"
+  writer = (
+    "import sys, typerconf\n"
+    "conf = typerconf.Config(conf_file=sys.argv[1])\n"
+    "for i in range(int(sys.argv[3])):\n"
+    "  conf.set(f'{sys.argv[2]}.k{i}', i)\n"
+  )
+  count = 100
+  writers = [subprocess.Popen([sys.executable, "-c", writer,
+                               str(conf_file), name, str(count)])
+             for name in ["first", "second", "third"]]
+  for process in writers:
+    assert process.wait(timeout=120) == 0
+
+  data = json.loads(conf_file.read_text())
+  for name in ["first", "second", "third"]:
+    assert len(data[name]) == count
+<<test imports>>=
+import subprocess
+@
+
+Python's standard library has file locks only per platform: [[fcntl]] on Unix 
+and [[msvcrt]] on Windows.
+We use the [[filelock]] package~\cite{Filelock} instead, which is a platform 
+independent lock over both, since [[typerconf]] uses [[platformdirs]] 
+precisely to work on all of them.
+The lock is a separate file next to the config, [[config.json.lock]], since 
+the config file itself is replaced on every write and a lock on it would be 
+lost with the old file.
+We lock the resolved path, so that a symbolic link and its target share one 
+lock, and we create the directory first, since the lock file goes there.
+A path that is not a regular file, like [[/dev/null]], is not replaced 
+(\cref{ConfigFile}) and gets no lock either: its directory is usually not 
+ours to write in.
+<<helper functions>>=
+def config_file_lock(conf_file: str):
+  """
+  Returns a context manager that locks the config file `conf_file` against 
+  other processes for a read-modify-write.
+  """
+  conf_path = os.path.realpath(conf_file)
+  if os.path.exists(conf_path) and not os.path.isfile(conf_path):
+    return contextlib.nullcontext()
+  os.makedirs(os.path.dirname(conf_path), mode=0o700, exist_ok=True)
+  return filelock.FileLock(f"{conf_path}.lock")
 @
 
 Let's test this.
@@ -1116,10 +1328,12 @@ def set(path: str, value: typing.Any):
   exists.
   """
   conf = Config()
-  conf.read_config()
+  conf.read_config(writeback=True)
   conf.set(path, value)
-  conf.write_config()
 @
+
+The module-level [[set]] is a read-modify-write of the file too, so it uses 
+the write back of [[.set]] to get the lock (\cref{writeback}).
 
 
 \section{The [[config]] command}
