@@ -101,11 +101,16 @@ time it is read or written, from the first of these that is set:
 import typerconf as config
 
 config.set_app_name("nytid")            # not the name of a wrapper script
-config.set_conf_file(home / "config.json")  # e.g. from the program's option
+if args.config_file:                    # the user chose a file
+  config.set_conf_file(args.config_file)
 ```
 
-The environment variable is meant for whoever runs the program, notably
-a test suite, which should never touch the user's real file:
+Call `set_conf_file`{.python} only for a file the user chose explicitly,
+never with a default of the program's own: it wins over the environment
+variable, as a command-line option conventionally does, so a default
+would stop the environment variable from working. The environment
+variable is meant for whoever runs the program, notably a test suite,
+which should never touch the user's real file:
 
 ``` python
 @pytest.fixture(autouse=True)
@@ -113,9 +118,12 @@ def isolated_config(tmp_path, monkeypatch):
   monkeypatch.setenv("TYPERCONF_FILE", str(tmp_path / "config.json"))
 ```
 
-The file is written atomically, readable only by its owner, and under a
-lock, so that a failed write or two programs writing at once cannot lose
-settings.
+The file is written atomically and readable only by its owner, so a
+failed write leaves the old file intact. Writing back takes a lock and
+first merges in what other programs have written, so values set by two
+programs at once are both kept (a key that one program removes can,
+however, come back from the other's copy). The directory of the file
+must be writable, since the lock and the temporary file go there.
 
 ### Without the CLI {#ConfigUsage}
 

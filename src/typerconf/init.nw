@@ -164,12 +164,17 @@ Instead, the default is now [[None]] and the methods ask
 That function also gives two supported ways to choose the file.
 In order of precedence:
 \begin{description}
-\item[The function [[set_conf_file]] ] is for the program itself, for instance when it has
-its own environment variable or option for a home directory.
-It wins over the environment because it is the program's deliberate choice.
-\item[The environment variable [[TYPERCONF_FILE]] ] is for whoever runs the
+\item[The function [[set_conf_file]] ] is for a file that the user chose 
+explicitly, through the program's option or its own environment variable.
+It wins over the environment for the same reason that a command-line option 
+conventionally wins over an environment variable: it is the more specific 
+choice.
+A program must therefore not call it with a default of its own; that would 
+defeat the environment variable below.
+\item[The environment variable [[TYPERCONF_FILE]] ] is for whoever runs the 
 program, notably a test suite that must not touch the user's real file.
-It works without the program's cooperation.
+It works without the program's cooperation, as long as the program leaves 
+[[set_conf_file]] to explicit choices.
 \item[The file [[config.json]] in [[dirs.user_config_dir]] ] is the default,
 read from [[dirs]] at the time of the call, so [[set_app_name]] (or replacing
 [[dirs]]) takes effect at once.
@@ -857,9 +862,11 @@ except NotADirectoryError as err:
   raise NotADirectoryError(f"A part of the path is a file, "
                            f"but used as directory: {err}")
 except json.decoder.JSONDecodeError as err:
-  raise ValueError(f"Config file {conf_file} "
+  raise ValueError(f"Config file {conf_file.name} "
                    f"could not be decoded: {err}")
 @
+(By then [[conf_file]] is the opened file, so it is its [[.name]] that names 
+the file; the config command shows this message to the user.)
 
 Now, let's test the read errors.
 <<test functions>>=
@@ -1040,8 +1047,8 @@ def test_failed_write_keeps_old_file(tmp_path):
     conf.set("keep.that", object())
 
   assert conf_file.read_bytes() == old_contents
-  assert sorted(path.name for path in tmp_path.iterdir()) == \
-    ["config.json", "config.json.lock"]
+  assert not [path for path in tmp_path.iterdir()
+              if path.name.endswith(".tmp")]
 @
 
 A config that is a symbolic link stays a link, and the file it points to 
@@ -1058,6 +1065,7 @@ def test_write_config_through_symlink(tmp_path):
 
   assert link.is_symlink()
   assert json.loads(target.read_text()) == {"a": "b"}
+  assert [path.name for path in target.parent.iterdir()] == ["config.json"]
 @
 
 Writing to the config file can also yield errors.
@@ -1170,21 +1178,62 @@ with config_file_lock(self.__conf_file):
   self.write_config(self.__conf_file)
 @
 
+
+Python's standard library has file locks only per platform: [[fcntl]] on Unix 
+and [[msvcrt]] on Windows.
+We use the [[filelock]] package~\cite{Filelock} instead, which is a platform 
+independent lock over both, since [[typerconf]] uses [[platformdirs]] 
+precisely to work on all of them.
+The price of the lock and the merge is that every write back reads the file, 
+takes a lock and syncs to disk; a program that sets many values in a loop 
+should set them without write back and call [[.write_config]] once.
+The lock is a separate file next to the config, [[config.json.lock]], since 
+the config file itself is replaced on every write and a lock on it would be 
+lost with the old file.
+The lock goes next to the path as given, not next to the target of a 
+symbolic link: the target is often in a dotfiles repository, where a lock 
+file would be clutter.
+We create the directory first, since the lock file goes there.
+A path that is not a regular file, like [[/dev/null]], is not replaced 
+(\cref{ConfigFile}) and gets no lock either: its directory is usually not 
+ours to write in.
+<<helper functions>>=
+def config_file_lock(conf_file: str):
+  """
+  Returns a context manager that locks the config file `conf_file` against 
+  other processes for a read-modify-write.
+  """
+  if os.path.exists(conf_file) and not os.path.isfile(conf_file):
+    return contextlib.nullcontext()
+  conf_path = os.path.abspath(conf_file)
+  os.makedirs(os.path.dirname(conf_path), mode=0o700, exist_ok=True)
+  return filelock.FileLock(f"{conf_path}.lock")
+@
+
 To test this we need real concurrency, so we start separate Python 
 processes.
-Each process keeps one [[Config]] with write back, the way a long-running 
-program does, and sets keys of its own, many times.
+Each process sets keys of its own, many times, either through one [[Config]] 
+with write back, the way a long-running program does, or through the 
+module-level [[set]].
 If a process wrote its outdated copy, or two processes interleaved their 
 read and write, keys of the other process would be missing in the end.
 <<test functions>>=
-def test_concurrent_writers_keep_all_keys(tmp_path):
+CONFIG_WRITER = (
+  "import sys, typerconf\n"
+  "conf = typerconf.Config(conf_file=sys.argv[1])\n"
+  "for i in range(int(sys.argv[3])):\n"
+  "  conf.set(f'{sys.argv[2]}.k{i}', i)\n"
+)
+MODULE_WRITER = (
+  "import os, sys, typerconf\n"
+  "os.environ['TYPERCONF_FILE'] = sys.argv[1]\n"
+  "for i in range(int(sys.argv[3])):\n"
+  "  typerconf.set(f'{sys.argv[2]}.k{i}', i)\n"
+)
+
+@pytest.mark.parametrize("writer", [CONFIG_WRITER, MODULE_WRITER])
+def test_concurrent_writers_keep_all_keys(tmp_path, writer):
   conf_file = tmp_path / "config.json"
-  writer = (
-    "import sys, typerconf\n"
-    "conf = typerconf.Config(conf_file=sys.argv[1])\n"
-    "for i in range(int(sys.argv[3])):\n"
-    "  conf.set(f'{sys.argv[2]}.k{i}', i)\n"
-  )
   count = 100
   writers = [subprocess.Popen([sys.executable, "-c", writer,
                                str(conf_file), name, str(count)])
@@ -1197,32 +1246,6 @@ def test_concurrent_writers_keep_all_keys(tmp_path):
     assert len(data[name]) == count
 <<test imports>>=
 import subprocess
-@
-
-Python's standard library has file locks only per platform: [[fcntl]] on Unix 
-and [[msvcrt]] on Windows.
-We use the [[filelock]] package~\cite{Filelock} instead, which is a platform 
-independent lock over both, since [[typerconf]] uses [[platformdirs]] 
-precisely to work on all of them.
-The lock is a separate file next to the config, [[config.json.lock]], since 
-the config file itself is replaced on every write and a lock on it would be 
-lost with the old file.
-We lock the resolved path, so that a symbolic link and its target share one 
-lock, and we create the directory first, since the lock file goes there.
-A path that is not a regular file, like [[/dev/null]], is not replaced 
-(\cref{ConfigFile}) and gets no lock either: its directory is usually not 
-ours to write in.
-<<helper functions>>=
-def config_file_lock(conf_file: str):
-  """
-  Returns a context manager that locks the config file `conf_file` against 
-  other processes for a read-modify-write.
-  """
-  conf_path = os.path.realpath(conf_file)
-  if os.path.exists(conf_path) and not os.path.isfile(conf_path):
-    return contextlib.nullcontext()
-  os.makedirs(os.path.dirname(conf_path), mode=0o700, exist_ok=True)
-  return filelock.FileLock(f"{conf_path}.lock")
 @
 
 Let's test this.
@@ -1474,12 +1497,19 @@ exist, since [[.set]] can create missing dictionary keys but not list
 entries.
 Here the reason is not obvious from the path, so we keep the message of 
 [[.set]].
-The file is unchanged, since [[.set]] raises before it writes back.
+It also fails when the file cannot be written, which since version~3 
+includes a directory we may not create files in: the lock file and the 
+temporary file go there (\cref{writeback,ConfigFile}).
+The message of the [[OSError]] names the file.
+In both cases the file is unchanged, since [[.set]] raises before it writes 
+back.
 <<set [[values]] at [[path]] or exit with an error>>=
 try:
   conf.set(path, values)
 except KeyError as err:
   config_error(f"cannot set {path}: {err.args[0]}")
+except OSError as err:
+  config_error(f"cannot set {path}: {err}")
 @
 
 Let's verify that both commands print one line on stderr and exit with 
@@ -1510,8 +1540,8 @@ def test_config_cmd_missing_key(isolated_conf_file, capsys):
 
 Setting through a missing list index fails the same way, and leaves the file 
 as it was.
-So does a file that is not valid JSON, which up to version~2 silently 
-swallowed the value.
+So does a config in a directory we may not write in, and a file that is not 
+valid JSON, which up to version~2 silently swallowed the value.
 <<test functions>>=
 def test_config_cmd_set_errors(isolated_conf_file):
   cli = typer.Typer()
@@ -1523,11 +1553,30 @@ def test_config_cmd_set_errors(isolated_conf_file):
   assert result.stderr.startswith("config: cannot set l.5: ")
   assert json.loads(isolated_conf_file.read_text()) == {"l": [1]}
 
+  read_only = isolated_conf_file.parent / "read-only"
+  read_only.mkdir()
+  (read_only / "config.json").write_text("{}")
+  read_only.chmod(0o555)
+  try:
+    result = runner.invoke(typer_config_cli(read_only / "config.json"),
+                           ["x", "--set", "y"])
+  finally:
+    read_only.chmod(0o755)
+  assert result.exit_code == 1
+  assert result.stderr.startswith("config: cannot set x: ")
+  assert "Permission denied" in result.stderr
+
   isolated_conf_file.write_text("")
   result = runner.invoke(cli, ["x", "--set", "y"])
   assert result.exit_code == 1
-  assert "could not be decoded" in result.stderr
+  assert result.stderr.startswith(
+    f"config: Config file {isolated_conf_file} could not be decoded: ")
   assert isolated_conf_file.read_text() == ""
+
+def typer_config_cli(conf_path):
+  cli = typer.Typer()
+  add_config_cmd(cli, str(conf_path))
+  return cli
 @
 
 If the user supplies only one argument on the command line, we don't want it to 
