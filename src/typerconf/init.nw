@@ -1351,9 +1351,19 @@ The default values are the special Typer objects that specify how the command
 and options should behave.
 We can autocomplete the path since we can predict the possible values.
 The same cannot be said of the value to store, that can be arbitrary.
+The completion must offer the paths of the file the command works on, so it 
+is a closure over [[conf_path]], like [[config_cmd]] itself; a callback that 
+always read the default file would complete from another program's file, or 
+from none, whenever [[conf_path]] is given.
+Typer finds the incomplete text by the annotation [[str]], so the closure is 
+a [[def]] rather than a [[lambda]].
+(See \cref{CompletePath} for [[complete_command_path]].)
 <<argument definitions for [[config_cmd]]>>=
+def complete_config_path(incomplete: str):
+  return complete_command_path(incomplete, conf_path)
+
 path_arg = typer.Argument(help=<<[[config]] path arg doc>>,
-                          autocompletion=complete_path_callback)
+                          autocompletion=complete_config_path)
 <<[[config]] path arg doc>>=
 "Path in config, e.g. 'courses.datintro22'. "
 "Empty string is root of config. Defaults to "
@@ -1611,11 +1621,68 @@ def test_roundtrip_numeric_dict_keys():
   assert loaded_conf.get(path) == value
 @
 
-Now, the callback must not have any additional arguments, like we want that 
-[[conf]] argument for testing.
+The config command completes from the file it works on, which is the 
+default file or [[conf_path]].
+It reads the file the same way as the command does, with 
+[[load_command_config]].
+Completion runs while the user is typing, so a file that cannot be read must 
+not end in a traceback in the middle of the command line; we offer nothing 
+instead, and the command itself reports the error when it is run.
+<<helper functions>>=
+def complete_command_path(initial_path: str, conf_path: str = None):
+  """
+  Returns the paths starting with `initial_path` in the config file 
+  `conf_path`, or in the default config file if `conf_path` is None.
+  Returns no paths if the file cannot be read.
+  """
+  try:
+    conf = load_command_config(conf_path)
+  except (ValueError, OSError):
+    return []
+  return complete_path(initial_path, conf)
+@
+
+Let's verify the completion of a command with its own file.
+The file holds a path that the default file lacks, and the reverse.
+We take the command that Typer builds and ask the argument for its 
+completions, as the shell does.
+<<test functions>>=
+def test_completion_uses_conf_path(tmp_path, isolated_conf_file):
+  isolated_conf_file.write_text(json.dumps({"default_only": 1}))
+  own_conf = tmp_path / "own.json"
+  own_conf.write_text(json.dumps({"own": {"key": 1}}))
+
+  cli = typer.Typer()
+  add_config_cmd(cli, str(own_conf))
+
+  assert completions(cli, "o") == ["own", "own.key"]
+  assert completions(cli, "d") == []
+
+def test_completion_of_unreadable_file(isolated_conf_file):
+  isolated_conf_file.write_text("not JSON")
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  assert completions(cli, "") == []
+
+def completions(cli, incomplete):
+  command = typer.main.get_command(cli)
+  path_param = next(param for param in command.params
+                    if param.name == "path")
+  ctx = command.make_context("config", [], resilient_parsing=True)
+  return [item.value for item in path_param.shell_complete(ctx, incomplete)]
+<<test imports>>=
+import typer.main
+@
+
+The callback without a [[conf_path]], which version~2 used for every 
+command, remains for programs that use it in their own options.
+It completes from the default file.
 <<helper functions>>=
 def complete_path_callback(initial_path: str):
-  return complete_path(initial_path)
+  """
+  Returns the paths starting with `initial_path` in the default config file.
+  """
+  return complete_command_path(initial_path)
 @
 
 
