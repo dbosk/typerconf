@@ -17,6 +17,7 @@ import typing
 from typing import Annotated
 
 <<set up platformdirs dirs>>
+<<module state>>
 
 <<classes>>
 <<helper functions>>
@@ -122,6 +123,139 @@ So we will extract the basename and use that.
 normalized_path = os.path.normpath(sys.argv[0])
 basename = os.path.basename(normalized_path)
 dirs = platformdirs.AppDirs(basename)
+@
+
+\subsection{Choosing another application name}
+
+The program name is a guess, and sometimes a bad one.
+Under [[pytest]] it is [[pytest]], so every project whose tests use
+[[typerconf]] shares [[~/.config/pytest/config.json]]; a program started
+through a wrapper script or [[python -m]] gets the wrapper's name.
+A program that knows its own name can therefore set it.
+We replace the module attribute [[dirs]] rather than keeping a name somewhere
+else, because programs already read [[typerconf.dirs]] for their other
+directories (data, cache), and those should move along with the config file.
+<<helper functions>>=
+def set_app_name(name: str):
+  """
+  Use `name` instead of the program name (`sys.argv[0]`) for the application
+  directories in `dirs`, and thus for the default config file.
+  """
+  global dirs
+  dirs = platformdirs.AppDirs(name)
+@
+
+\subsection{Resolving the default config file}\label{DefaultConfFile}
+
+Up to version~2, the default config file was a default argument of
+[[Config.read_config]] and [[Config.write_config]].
+Python evaluates a default argument once, when the [[def]] statement runs, that
+is when the module is imported.
+So the path was fixed before the program could say anything about it: replacing
+[[typerconf.dirs]] afterwards changed nothing, and the only way to redirect the
+file was to overwrite the methods' [[__defaults__]], which tools on
+[[typerconf]] did in their tests.
+Instead, the default is now [[None]] and the methods ask
+[[default_conf_file]] for the path each time they are called.
+
+That function also gives two supported ways to choose the file.
+In order of precedence:
+\begin{description}
+\item[The function [[set_conf_file]] ] is for the program itself, for instance when it has
+its own environment variable or option for a home directory.
+It wins over the environment because it is the program's deliberate choice.
+\item[The environment variable [[TYPERCONF_FILE]] ] is for whoever runs the
+program, notably a test suite that must not touch the user's real file.
+It works without the program's cooperation.
+\item[The file [[config.json]] in [[dirs.user_config_dir]] ] is the default,
+read from [[dirs]] at the time of the call, so [[set_app_name]] (or replacing
+[[dirs]]) takes effect at once.
+\end{description}
+<<module state>>=
+CONF_FILE_ENV = "TYPERCONF_FILE"
+_conf_file_override = None
+<<helper functions>>=
+def set_conf_file(conf_file: typing.Optional[str]):
+  """
+  Use `conf_file` as the default config file from now on, instead of
+  `config.json` in the application's config directory.
+  `None` returns to the default.
+  """
+  global _conf_file_override
+  _conf_file_override = conf_file
+
+def default_conf_file() -> str:
+  """
+  Returns the path of the default config file, resolved at the time of the
+  call. In order of precedence:
+  1. the file given to `set_conf_file`;
+  2. the file named by the environment variable `TYPERCONF_FILE`;
+  3. `config.json` in `dirs.user_config_dir`.
+  """
+  if _conf_file_override is not None:
+    return os.fspath(_conf_file_override)
+  if env_file := os.environ.get(CONF_FILE_ENV):
+    return env_file
+  return f"{dirs.user_config_dir}/config.json"
+@
+
+Our own tests use the environment variable to give every test a fresh file
+of its own: no test can read or write the user's configuration, and no test
+passes only because an earlier one stored something.
+The fixture also restores [[dirs]] and the [[set_conf_file]] override, since
+some tests below change them.
+<<test functions>>=
+@pytest.fixture(autouse=True)
+def isolated_conf_file(tmp_path, monkeypatch):
+  conf_file = tmp_path / "config.json"
+  monkeypatch.setenv(CONF_FILE_ENV, str(conf_file))
+  monkeypatch.setattr(typerconf, "dirs", typerconf.dirs)
+  monkeypatch.setattr(typerconf, "_conf_file_override", None)
+  return conf_file
+<<test imports>>=
+import json
+import pytest
+import types
+import typerconf
+@
+
+Now let's verify the three sources and their order.
+The first test is the one version~2 failed: a program, or its tests, replaces
+[[dirs]] after the import, and [[get]] and [[set]] follow.
+<<test functions>>=
+def test_default_conf_file_follows_dirs(tmp_path, monkeypatch):
+  monkeypatch.delenv(CONF_FILE_ENV)
+  typerconf.dirs = types.SimpleNamespace(user_config_dir=str(tmp_path))
+
+  set("a.b", "c")
+
+  conf_file = tmp_path / "config.json"
+  assert json.loads(conf_file.read_text()) == {"a": {"b": "c"}}
+  assert get("a.b") == "c"
+
+def test_set_app_name(monkeypatch):
+  monkeypatch.delenv(CONF_FILE_ENV)
+  set_app_name("some-app")
+
+  assert os.path.basename(typerconf.dirs.user_config_dir) == "some-app"
+  assert default_conf_file() == \
+    f"{typerconf.dirs.user_config_dir}/config.json"
+
+def test_env_conf_file(isolated_conf_file):
+  set("x", "y")
+  assert json.loads(isolated_conf_file.read_text()) == {"x": "y"}
+
+def test_set_conf_file_wins_over_env(tmp_path, isolated_conf_file):
+  chosen = tmp_path / "chosen.json"
+  set_conf_file(chosen)
+  set("x", "y")
+  assert json.loads(chosen.read_text()) == {"x": "y"}
+  assert not isolated_conf_file.exists()
+
+  set_conf_file(None)
+  assert default_conf_file() == str(isolated_conf_file)
+<<test imports>>=
+import os
 @
 
 
@@ -390,7 +524,7 @@ def test_set_path_remove():
 
 We also want to remove from a longer path.
 <<test functions>>=
-def test_set_path_list():
+def test_set_path_remove_list():
   path = "courses.prgx22.TAs"
   conf.set(path, None)
   try:
@@ -485,9 +619,20 @@ return paths
 @
 
 We can test it like this.
+The test builds its own config, since the shared [[conf]] above is changed by 
+other tests and may hold empty containers by the time this one runs.
 <<test functions>>=
 def test_paths():
+  conf = Config({
+    "courses": {
+      "datintro22": {
+        "url": "https://...",
+        "TAs": ["Asse", "Assa"]
+      }
+    }
+  })
   assert "courses.datintro22.TAs" in conf.paths()
+  assert "courses.datintro22.TAs.1" in conf.paths()
   for path in conf.paths():
     assert conf.get(path)
 @
@@ -498,16 +643,17 @@ We want to be able to read a config file stored in the system.
 We have two cases.
 
 The first case is the default config file.
-The configuration file is stored in a suitable system location.
-We use the AppDirs package for the default location, we have the [[dirs]] 
-instance above.
+The configuration file is stored in a suitable system location, which
+[[default_conf_file]] (\cref{DefaultConfFile}) resolves at the time of the
+call.
 We want to read the config and load the JSON structure as outlined above 
 (\cref{ConfigStructure}).
 
 The second case is that we want to open another file of our liking.
 
 We will take the file as an argument.
-The default will be the path to the default config file.
+The default is [[None]], meaning the default config file; it must not be the
+path itself, since a default argument is evaluated once, at import.
 Then we can just specify a different path to open another file.
 However, sometimes we want to read from an already opened file, so we will also 
 accept anything that [[open]] would accept.
@@ -519,8 +665,7 @@ Anything that is derived from [[io.IOBase]] is already opened.
 Anything else, we pass to [[open]] to handle.
 <<Config methods for reading from and writing to file>>=
 def read_config(self,
-                conf_file: pathlib.Path =
-                  f"{dirs.user_config_dir}/config.json",
+                conf_file: pathlib.Path = None,
                 <<additional [[read_config]] args>>):
   """
   Reads the config data structure (JSON) into the Config object.
@@ -531,6 +676,7 @@ def read_config(self,
 
   <<documentation of config read error handling>>
   """
+  <<resolve [[conf_file]] if not given>>
   if isinstance(conf_file, io.IOBase):
     <<read the data into [[self.__data]]>>
   else:
@@ -539,10 +685,18 @@ def read_config(self,
   <<additional [[read_config]] args processing>>
 <<[[conf_file]] argument doc>>=
 `conf_file` is an optional argument providing one of the following:
+- `None` (the default), the default config file as `default_conf_file`
+  returns it at the time of the call;
 - an already opened file object (anything derived from `io.IOBase`);
 - anything that `open` can handle, for instance:
   - a string, which is the path to the config file;
   - an integer, which is a file descriptor (see `os.open`).
+@
+
+Without a file, we ask for the default one now, at the time of the call.
+<<resolve [[conf_file]] if not given>>=
+if conf_file is None:
+  conf_file = default_conf_file()
 @
 
 Let's start with reading the config file.
@@ -732,13 +886,12 @@ def test_conf_read_errors():
 Conversely, we want to write the data to the config file as well.
 We do the same things as above, but open for writing instead.
 <<Config methods for reading from and writing to file>>=
-def write_config(self,
-                 conf_file: pathlib.Path =
-                  f"{dirs.user_config_dir}/config.json"):
+def write_config(self, conf_file: pathlib.Path = None):
   """
   Stores the config data (as JSON) in the config file.
   <<[[conf_file]] argument doc>>
   """
+  <<resolve [[conf_file]] if not given>>
   if isinstance(conf_file, io.IOBase):
     <<write the data from [[self.__data]]>>
   else:
@@ -916,25 +1069,24 @@ if writeback:
 We test this in a similar fashion as before.
 However, now we will use the [[.read_config]] method to set the write back.
 <<test functions>>=
-def test_writeback_read_config():
-  with tempfile.NamedTemporaryFile("w") as tmp_conf_file:
-    tmp_conf_file_name = "/tmp/writeback" #tmp_conf_file.name
-    path = "the.path"
-    first_value = "1st"
-    second_value = "2nd"
+def test_writeback_read_config(tmp_path):
+  tmp_conf_file_name = tmp_path / "writeback.json"
+  path = "the.path"
+  first_value = "1st"
+  second_value = "2nd"
 
-    initial_conf = Config()
-    initial_conf.set(path, first_value)
-    initial_conf.write_config(tmp_conf_file_name)
+  initial_conf = Config()
+  initial_conf.set(path, first_value)
+  initial_conf.write_config(tmp_conf_file_name)
 
-    conf = Config()
-    conf.read_config(tmp_conf_file_name, writeback=True)
-    assert conf.get(path) == first_value
-    conf.set(path, second_value)
+  conf = Config()
+  conf.read_config(tmp_conf_file_name, writeback=True)
+  assert conf.get(path) == first_value
+  conf.set(path, second_value)
 
-    last_conf = Config()
-    last_conf.read_config(tmp_conf_file_name)
-    assert last_conf.get(path) == second_value
+  last_conf = Config()
+  last_conf.read_config(tmp_conf_file_name)
+  assert last_conf.get(path) == second_value
 @
 
 
@@ -987,7 +1139,6 @@ def add_config_typer(cli: typer.Typer, conf_path: str = None):
 
   If `conf_path` is not None, use that file instead of the default.
   """
-  <<set up a [[conf]] object for the config>>
   <<define [[config_cmd]] function>>
   <<define config subcommand as part of [[cli]]>>
 @
@@ -1005,25 +1156,35 @@ def add_config_argparse(subparsers: argparse._SubParsersAction,
 
   If `conf_path` is not None, use that file instead of the default.
   """
-  <<set up a [[conf]] object for the config>>
   <<define [[config_cmd]] function>>
   <<add [[config]] subcommand to [[subparsers]]>>
 @
 
-We want to use [[conf_path]], which is the path to the config file, when we set 
-up the [[conf]] object that we'll use later.
-If [[conf_path]] is [[None]], we should use the default config file (as 
-determined by the [[.read_config]] method of [[Config]]).
-Otherwise, we supply [[.read_config]] with the [[conf_path]] value.
-<<set up a [[conf]] object for the config>>=
-conf = Config()
-try:
-  if conf_path:
+The command works on [[conf_path]], or on the default config file if 
+[[conf_path]] is [[None]] (as [[.read_config]] resolves it).
+It reads the file when the command runs, not when it is added to [[cli]].
+Adding happens when the program's CLI module is imported, which is too early 
+for the program to choose its file with [[set_conf_file]] or 
+[[set_app_name]], for a test to redirect it, and for the value to be current 
+when the command finally runs.
+Reading is a function rather than a chunk, since the command and its path 
+completion (\cref{CompletePath}) both need it.
+
+A file that is not valid JSON is treated as empty, as before.
+Write back stays off in that case, since [[.read_config]] raises before 
+enabling it, so the corrupted file is not overwritten.
+<<helper functions>>=
+def load_command_config(conf_path: str = None) -> Config:
+  """
+  Returns the config that the config command works on, with write back: read 
+  from `conf_path`, or from the default config file if `conf_path` is None.
+  """
+  conf = Config()
+  try:
     conf.read_config(conf_path, writeback=True)
-  else:
-    conf.read_config(writeback=True)
-except ValueError:
-  pass
+  except ValueError:
+    pass
+  return conf
 @
 
 Now we can construct the function that will do the actual work.
@@ -1035,6 +1196,7 @@ def config_cmd(path: Annotated[str, path_arg] = "",
   """
   <<[[config]] command doc>>
   """
+  conf = load_command_config(conf_path)
   if values:
     <<change [[values]] to non-list if one-element list>>
     <<if [[values]] is empty string, replace it with [[None]]>>
@@ -1191,16 +1353,16 @@ assert "courses" not in result.stdout
 @
 
 Let's also test it with the non-default config.
-Note that we want the temporary file to open it ourselves, hence we close it 
-immediately (through an empty [[with]] statement) and ensure it's not deleted 
-on closing.
+The file starts as an empty JSON object: an empty file is not valid JSON, so 
+the command would refuse to write back to it (see 
+[[load_command_config]]).
 <<test functions>>=
-def test_cli_not_default_conf():
-  with tempfile.NamedTemporaryFile(delete=False) as tmp_conf:
-    pass
+def test_cli_not_default_conf(tmp_path):
+  tmp_conf = tmp_path / "other.json"
+  tmp_conf.write_text("{}")
 
   cli = typer.Typer()
-  add_config_cmd(cli, tmp_conf.name)
+  add_config_cmd(cli, str(tmp_conf))
 
   <<run tests on [[cli]]>>
 @
@@ -1228,7 +1390,27 @@ def test_short_paths():
   assert result.exit_code != 0
 @
 
-\subsection{Autocompleting the path}
+Finally, the command must read its file when it runs.
+We build the CLIs first and write the file afterwards, as a program does
+when it chooses its file after importing the module that builds its CLI.
+<<test functions>>=
+def test_config_cmd_reads_file_when_run(isolated_conf_file, capsys):
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  parser = argparse.ArgumentParser()
+  add_config_cmd(parser.add_subparsers())
+
+  isolated_conf_file.write_text(json.dumps({"late": "value"}))
+
+  result = runner.invoke(cli, ["late"])
+  assert "late = value" in result.stdout
+
+  args = parser.parse_args(["config", "late"])
+  args.func(args)
+  assert "late = value" in capsys.readouterr().out
+@
+
+\subsection{Autocompleting the path}\label{CompletePath}
 
 The [[complete_path]] function returns the possible completions for an 
 incomplete path from the command line.
