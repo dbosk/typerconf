@@ -3947,26 +3947,58 @@ def complete_command_path(initial_path: str, conf_path: str = None,
   `conf_path`, or in the default config file if `conf_path` is None, 
   followed by the names of the settings declared in `settings` that the file 
   lacks. Returns no paths from the file if it cannot be read.
+
+  A path that a setting in `settings` declares is a pair of the path and 
+  what the setting means; the others are strings.
   """
   try:
     paths = list(complete_path(initial_path, load_command_config(conf_path)))
   except (ValueError, OSError):
     paths = []
   <<add the declared names that start with [[initial_path]] to [[paths]]>>
+  <<pair the declared paths with what they mean>>
   return paths
 @
 
 After the paths in the file come the declared settings that the file lacks, 
 since a user who completes a path is often looking for a setting to set.
-For a family we offer the members the program knows of.
+For a family we offer the members the program knows of, or, if it knows of 
+none, the prefix, which shows the user where the members go.
 <<add the declared names that start with [[initial_path]] to [[paths]]>>=
 for item in settings or []:
   if isinstance(item, SettingFamily):
     names = [f"{item.name}.{member}" for member in item.known_members()]
+    names = names or [f"{item.name}."]
   else:
     names = [item.name]
   paths += [name for name in names
             if name.startswith(initial_path) and name not in paths]
+@
+
+Typer completes a pair of a value and a text with the text as its help, 
+which shells such as zsh show next to the value, while bash shows only the 
+values.
+So a path that a setting declares gets what the setting means, a member its 
+own meaning or the family's (\cref{SettingFamily}), and a family's prefix, 
+which ends in a dot and so is no setting's name, the family's.
+<<pair the declared paths with what they mean>>=
+paths = [completion_with_help(path, settings) for path in paths]
+<<helper functions>>=
+def completion_with_help(path: str, settings: "Settings" = None):
+  """
+  Returns `path` and what the setting at `path` in `settings` means, as a 
+  pair, or `path` alone if no setting with a meaning is declared there.
+  """
+  if not settings:
+    return path
+  if path.endswith("."):
+    declared = next((item for item in settings
+                     if item.name == path[:-1]), None)
+  else:
+    declared = settings.find(path)
+  if declared and declared.help:
+    return path, declared.help
+  return path
 @
 
 Let's verify the completion of a command with its own file.
@@ -4002,13 +4034,41 @@ def test_completion_of_unreadable_file(isolated_conf_file):
   assert completions(cli, "") == []
 
 def completions(cli, incomplete):
+  return [value for value, _ in completion_items(cli, incomplete)]
+
+def completion_items(cli, incomplete):
   command = typer.main.get_command(cli)
   path_param = next(param for param in command.params
                     if param.name == "path")
   ctx = command.make_context("config", [], resilient_parsing=True)
-  return [item.value for item in path_param.shell_complete(ctx, incomplete)]
+  return [(item.value, item.help)
+          for item in path_param.shell_complete(ctx, incomplete)]
 <<test imports>>=
 import typer.main
+@
+
+A declared setting is completed with what it means, which shells such as 
+zsh show next to it, a family's member with its own meaning or the 
+family's, and a path that no declaration covers without.
+A family whose members the program does not know is completed as its 
+prefix, so that the user sees where its members go.
+<<test functions>>=
+def test_completion_with_help(isolated_conf_file):
+  isolated_conf_file.write_text(json.dumps(
+    {"email": "x", "extra": 1, "tui": {"keys": {"quit": "q"}}}))
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  setting("email", help="contact address")
+  setting_family("tui.keys", defaults={"keep": "s"},
+                 member_help={"keep": "keep the paper"},
+                 help="keys of the TUI")
+  setting_family("todo.worker", help="workers of todo")
+  assert completion_items(cli, "e") == \
+    [("email", "contact address"), ("extra", None)]
+  assert completion_items(cli, "tui.keys.") == \
+    [("tui.keys.quit", "keys of the TUI"), ("tui.keys.keep", "keep the paper")]
+  assert completion_items(cli, "todo") == \
+    [("todo.worker.", "workers of todo")]
 @
 
 The callback without a [[conf_path]], which version~2 used for every 
