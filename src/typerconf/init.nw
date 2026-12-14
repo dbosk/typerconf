@@ -2353,7 +2353,11 @@ names further modules adds them to those still to import.
 
 A module that cannot be imported because one of its own dependencies is 
 missing, an optional package that is not installed, has no settings that 
-apply, so we leave it out with a warning.
+apply, so we leave it out.
+We log that at the level of information, not as a warning: for a user 
+without the optional package it is the normal state, and Python prints 
+warnings on stderr even when the program has not set up logging, on every 
+run, in the middle of a shell's completion too.
 A module that is not found itself is a mistake in the program, a misspelt 
 name say, and the error is raised.
 <<[[Settings]] methods>>=
@@ -2361,7 +2365,7 @@ def declared_in(self, *modules: str):
   """
   Names modules that declare settings in this registry, to import when the 
   registry is first listed or searched. A module whose own dependency is 
-  missing is left out with a warning.
+  missing is left out, which is logged.
   """
   self.__pending += modules
 
@@ -2377,7 +2381,7 @@ def import_pending(self):
       if err.name is None or module == err.name or \
           module.startswith(f"{err.name}."):
         raise
-      logging.getLogger(__name__).warning(
+      logging.getLogger(__name__).info(
         "the settings of %s are left out: %s", module, err)
 @
 
@@ -2526,7 +2530,7 @@ def test_settings_registry():
 
 Let's verify that modules named to a registry are imported only when it is 
 first listed or searched, that a module whose dependency is missing is left 
-out with a warning, and that a misspelt module is an error.
+out, which is logged, and that a misspelt module is an error.
 The modules are real files, which we import from a temporary directory and 
 remove from [[sys.modules]] again, so that no other test sees them.
 <<test functions>>=
@@ -2541,7 +2545,7 @@ def test_settings_declared_in(tmp_path, monkeypatch, caplog):
   try:
     declared_in("typerconf_test_lazy", "typerconf_test_needs")
     assert "typerconf_test_lazy" not in sys.modules
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
       assert [s.name for s in typerconf.settings] == ["lazy"]
     assert "typerconf_test_absent_dependency" in caplog.text
 
