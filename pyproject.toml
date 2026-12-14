@@ -36,9 +36,15 @@ python = "^3.10"
 typer = ">=0.25.1"
 platformdirs = "^4.9.6"
 filelock = ">=3.12"
+keyring = {version = ">=25", optional = true}
+
+[tool.poetry.extras]
+keyring = ["keyring"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = {version = "^9.0.2", python = "^3.10"}
+keyring = ">=25"
+"keyrings.alt" = ">=5"
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]

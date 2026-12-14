@@ -230,6 +230,33 @@ def isolated_conf_file(tmp_path, monkeypatch):
   monkeypatch.setattr(typerconf, "_conf_file_override", None)
   monkeypatch.setattr(typerconf, "settings", typerconf.Settings())
   return conf_file
+@
+
+Secrets go to the keyring (\cref{SettingSecrets}), and no test may touch 
+the user's own.
+So every test gets a keyring of its own: a real one, which keeps its 
+entries in a file, the plain-text backend of [[keyrings.alt]], in the test's 
+temporary directory.
+We set it before any test code runs, and a process that a test starts gets 
+the backend that fails on every use, through keyring's variable 
+[[PYTHON_KEYRING_BACKEND]].
+<<test functions>>=
+@pytest.fixture(autouse=True)
+def isolated_keyring(tmp_path, monkeypatch):
+  backend = keyrings.alt.file.PlaintextKeyring()
+  backend.file_path = str(tmp_path / "keyring.cfg")
+  keyring.set_keyring(backend)
+  monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
+  return backend
+
+def test_keyring_is_isolated(isolated_keyring, tmp_path):
+  assert keyring.get_keyring() is isolated_keyring
+  assert isolated_keyring.file_path == str(tmp_path / "keyring.cfg")
+<<test imports>>=
+import keyring
+import keyring.backends.fail
+import keyring.errors
+import keyrings.alt.file
 <<test imports>>=
 import json
 import pytest
@@ -1436,7 +1463,8 @@ class Source(typing.NamedTuple):
   """
   Where the value of a setting came from.
 
-  `kind` is "override", "env", "file", "default" or "unset"; `where` 
+  `kind` is "override", "env", "file", "keyring", "default" or "unset"; 
+  `where` 
   describes it for a 
   user, e.g. `SCHOLAR_EMAIL` or `email in ~/.config/scholar/config.json`.
   """
@@ -1479,6 +1507,7 @@ class Setting:
                validate: typing.Callable = None,
                redact: typing.Callable = None,
                help: str = "",
+               secret: bool = False,
                family: "SettingFamily" = None):
     """
     Declares the setting `name`, a dot-separated path in the config.
@@ -1491,7 +1520,8 @@ class Setting:
     self.env_names = [env] if isinstance(env, str) else list(env or [])
     self.type = type
     self.validate = validate
-    self.redact = redact
+    self.secret = secret
+    self.redact = redact or (hide_secret if secret else None)
     self.__help = help
     self.family = family
     self.__overrides = family.overrides if family else {}
@@ -1513,6 +1543,8 @@ class Setting:
   proxy URL without its password;
 - `help`, what the setting means, in a line, or a function without 
   arguments that returns it;
+- `secret`, whether the value goes in the keyring rather than the file, 
+  and is never shown;
 - `family`, the family the setting belongs to (see `setting_family`).
 @
 
@@ -1608,6 +1640,8 @@ Without a [[conf]] we read the default file now, at the time of the call
 names the file we actually read.
 A [[conf]] given by the program names its file if it has one, that is, if 
 it writes back to it (\cref{writeback}).
+Where the file holds the mark of a secret, the value is in the keyring 
+(\cref{SettingSecrets}).
 A [[null]] in the file counts as not set, as [[None]] does in the program, 
 and so does a value that the setting's type says is no value, in the file or 
 in the variable (\cref{SettingTypes}).
@@ -1622,8 +1656,12 @@ try:
   value = conf.get(self.name)
 except KeyError:
   value = None
-if value is not None:
+if is_keyring_mark(value):
+  source = Source("keyring", f"{self.name} in the keyring")
+  value = read_from_keyring(value, self.name)
+elif value is not None:
   source = Source("file", f"{self.name} in {conf_file}")
+if value is not None:
   value = self.parse(value, source.where, conf)
   if value is not None:
     return value, source
@@ -2198,11 +2236,13 @@ class SettingFamily:
                defaults=None,
                member_help=None,
                redact: typing.Callable = None,
+               secret: bool = False,
                help: str = ""):
     """
     Declares the family of settings below `prefix`.
 
-    - `type`, `redact` and `help` are those of every member (see `Setting`);
+    - `type`, `redact`, `secret` and `help` are those of every member (see 
+      `Setting`);
     - `validate(name, value, conf)` raises `ValueError` for a value that the 
       member `name` does not accept, given the config `conf` (which may be 
       None) to compare it with the other members;
@@ -2220,6 +2260,7 @@ class SettingFamily:
     self.defaults = defaults
     self.member_help = member_help
     self.redact = redact
+    self.secret = secret
     self.help = help
     self.overrides = {}
 
@@ -2236,6 +2277,7 @@ class SettingFamily:
                    default=lambda: self.default_of(member),
                    redact=self.redact,
                    help=lambda: self.help_of(member) or self.help,
+                   secret=self.secret,
                    family=self)
 
   <<[[SettingFamily]] methods>>
@@ -2272,7 +2314,8 @@ that have defaults, which are members even if the program names none.
 Those in a config are added after them, which may include members that the 
 program no longer knows.
 In the config, the members are the values below the prefix, not the objects 
-that hold them.
+that hold them, while the mark of a secret is a value 
+(\cref{SettingSecrets}).
 A program needs them all to read a family, such as scholar's keymap, 
 [[{m: KEYS[m].get() for m in KEYS.members()}]], so this is a method.
 <<[[SettingFamily]] methods>>=
@@ -2302,10 +2345,29 @@ def members(self, conf: "Config" = None) -> typing.List[str]:
     stored = []
   for path in stored:
     member = path[len(self.name) + 1:]
-    if member not in members and \
-        not isinstance(conf.get(path), (dict, list)):
+    if member not in members and is_stored_value(conf, path):
       members.append(member)
   return members
+<<helper functions>>=
+def is_stored_value(conf: "Config", path: str) -> bool:
+  """
+  Returns True if `path` in `conf` holds a value: neither an object nor a 
+  list that holds others, nor a part of the mark of a secret.
+  """
+  value = conf.get(path)
+  if is_keyring_mark(value):
+    return True
+  if inside_keyring_mark(conf, path):
+    return False
+  return not isinstance(value, (dict, list))
+
+def inside_keyring_mark(conf: "Config", path: str) -> bool:
+  """
+  Returns True if `path` in `conf` is a part of the mark of a secret.
+  """
+  parts = path.split(".")
+  return any(is_keyring_mark(conf.get(".".join(parts[:end])))
+             for end in range(1, len(parts)))
 @
 
 Let's verify a family one and three levels below its prefix, and that its 
@@ -3049,6 +3111,345 @@ def test_setting_fallback_text():
 @
 
 
+\subsection{Secrets in the keyring}\label{SettingSecrets}
+
+A password or a token does not belong in the config file, which is meant to 
+be kept, copied and shown (\cref{SettingRegistry}).
+It belongs in the user's keyring: the Secret Service of the desktop, the 
+macOS Keychain or the Windows Credential Locker, which the package 
+[[keyring]] reaches through one interface.
+A setting declared with [[secret=True]] is kept there, under the 
+application's name as the service and the setting's path as the user name, 
+and is never shown.
+[[keyring]] is an optional extra, [[typerconf[keyring]]], since most 
+programs have no secrets, and we import it only where we use it.
+
+The keyring cannot list what it holds, so the file keeps a mark where the 
+value would be, [[{"keyring": {"service": ..., "username": ...}}]].
+The mark lets the listings show that the secret exists and lets 
+[[--unset]] remove it, and it names the service, so that the secret is 
+found even if the application's name changes.
+[[Config.get]] returns the mark as it is, since it knows nothing of 
+settings; the setting reads the keyring where the file has a mark 
+(\cref{SettingClass}), so the order of the sources is the override, the 
+variable, the keyring, the file, and the default.
+A secret that an earlier version stored in the file as a plain value is 
+still read from there, and setting it again moves it to the keyring.
+<<helper functions>>=
+def keyring_service() -> str:
+  """
+  Returns the service under which secrets are kept in the keyring: the name 
+  of the application (see `set_app_name`).
+  """
+  return dirs.appname
+
+def keyring_mark(path: str) -> dict:
+  """
+  Returns the mark that the config file keeps for the secret at `path`.
+  """
+  return {"keyring": {"service": keyring_service(), "username": path}}
+
+def is_keyring_mark(value: typing.Any) -> bool:
+  """
+  Returns True if `value` is the mark of a secret in the keyring.
+  """
+  return isinstance(value, dict) and list(value) == ["keyring"] and \
+    isinstance(value["keyring"], dict) and \
+    sorted(value["keyring"]) == ["service", "username"]
+
+def hide_secret(value: typing.Any) -> str:
+  """Returns the text that shows a secret: none of it."""
+  return "(hidden: a secret)"
+@
+
+Reading the keyring fails in three ways, each with a message that says what 
+the user can do: the package is not installed, the keyring cannot be read, 
+or it no longer has the entry, which someone removed outside the program.
+<<helper functions>>=
+def read_from_keyring(mark: dict, name: str) -> str:
+  """
+  Returns the text that the keyring holds for the secret `name`, whose mark 
+  in the config is `mark`. Raises `SettingError` if it cannot.
+  """
+  entry = mark["keyring"]
+  try:
+    import keyring
+    import keyring.errors
+  except ImportError:
+    raise SettingError(f"{name} is in the keyring, but typerconf[keyring] "
+                       f"is not installed") from None
+  try:
+    text = keyring.get_password(entry["service"], entry["username"])
+  except keyring.errors.KeyringError as err:
+    raise SettingError(f"{name} is in the keyring, "
+                       f"which cannot be read: {err}") from None
+  if text is None:
+    raise SettingError(f"{name} is not in the keyring any more; "
+                       f"set it again")
+  return text
+@
+
+Storing differs in what happens without a keyring.
+There may be no keyring backend, on a server without a desktop say, or the 
+package may not be installed.
+Refusing would leave the user with no way to give the program its secret 
+but the environment, so we store the value in the file instead, which only 
+the user may read (\cref{ConfigFile}), and warn, naming the setting's 
+variable as the better place and the command that removes the value from 
+the file.
+A keyring that exists but refuses, a locked one or one whose user denied 
+access, is different: the user has a keyring and expects it to be used, so 
+that is an error.
+The keyring keeps text, so a value of another type is kept as its JSON.
+<<helper functions>>=
+def store_in_keyring(path: str, value: typing.Any) -> typing.Optional[str]:
+  """
+  Stores `value` in the keyring as the secret at `path`. Returns None if it 
+  did, or why it could not if there is no keyring. Raises `SettingError` if 
+  the keyring refuses.
+  """
+  text = value if isinstance(value, str) else json.dumps(value)
+  try:
+    import keyring
+    import keyring.errors
+  except ImportError:
+    return "typerconf[keyring] is not installed"
+  try:
+    keyring.set_password(keyring_service(), path, text)
+  except keyring.errors.NoKeyringError:
+    return "there is no keyring backend"
+  except keyring.errors.KeyringError as err:
+    raise SettingError(f"cannot store {path} in the keyring: {err}") from None
+  return None
+@
+
+The command and the setting's own [[set]] store values the same way, so 
+one function does it for both: a secret in the keyring with its mark in the 
+config, or in the config with a warning, and any other value in the config.
+It returns the warning rather than printing it, since the command prints 
+its remarks on stderr and a library logs them.
+A plain value that replaces a mark leaves the keyring's entry behind, so we 
+remove that entry first.
+<<helper functions>>=
+def store_setting(conf: Config, path: str, value: typing.Any,
+                  secret: bool = False,
+                  env_names: typing.Sequence[str] = ()) -> typing.Optional[str]:
+  """
+  Stores `value` at `path` in `conf`, a secret in the keyring with a mark in 
+  `conf`. Returns a warning if a secret had to be stored in `conf`; raises 
+  `SettingError` if the keyring refuses it.
+  """
+  if secret:
+    cause = store_in_keyring(path, value)
+    if cause is None:
+      conf.set(path, keyring_mark(path))
+      return None
+  warning = forget_keyring_entry(conf, path)
+  conf.set(path, value)
+  if secret:
+    return secret_in_file_warning(cause, path, conf.conf_file, env_names)
+  return warning
+
+def secret_in_file_warning(cause: str, path: str, conf_file: str,
+                           env_names: typing.Sequence[str]) -> str:
+  """
+  Returns the warning that the secret at `path` is stored in `conf_file` 
+  because of `cause`, with the better places for it.
+  """
+  remove = f"{dirs.appname} config {path} -u"
+  warning = f"{cause}, so {path} is stored in {conf_file} (mode 600)"
+  if env_names:
+    return (f"{warning}. Prefer setting {' or '.join(env_names)} and "
+            f"removing it from the file: {remove}")
+  return f"{warning}; {remove} removes it"
+@
+
+Removing a secret removes its entry from the keyring as well as its mark.
+An entry that is gone already is no matter; a keyring we cannot reach 
+leaves the entry there, which the user is told, while the mark is removed 
+anyway, since the user asked for the setting to go.
+<<helper functions>>=
+def remove_setting(conf: Config, path: str) -> typing.Optional[str]:
+  """
+  Removes the value at `path` in `conf`, and from the keyring if it is a 
+  secret there. Returns a warning if the keyring's entry is left. Raises 
+  `KeyError` if `conf` has no value at `path`.
+  """
+  conf.get(path)
+  warning = forget_keyring_entry(conf, path)
+  conf.set(path, None)
+  return warning
+
+def forget_keyring_entry(conf: Config, path: str) -> typing.Optional[str]:
+  """
+  Removes the keyring's entry of the secret at `path` if `conf` has its 
+  mark there. Returns a warning if the entry is left.
+  """
+  try:
+    mark = conf.get(path)
+  except KeyError:
+    return None
+  if not is_keyring_mark(mark):
+    return None
+  entry = mark["keyring"]
+  try:
+    import keyring
+    import keyring.errors
+  except ImportError:
+    return f"{path} is left in the keyring: typerconf[keyring] is not installed"
+  try:
+    keyring.delete_password(entry["service"], entry["username"])
+  except keyring.errors.PasswordDeleteError:
+    pass
+  except keyring.errors.KeyringError as err:
+    return f"{path} is left in the keyring: {err}"
+  return None
+@
+
+A program sets a setting through the setting, so that a secret goes where 
+it belongs and the value is checked like the command checks it.
+Without a config, it is the default file, with write back 
+(\cref{writeback}); [[None]] removes the setting.
+A warning is logged, since a library has no stderr of its own to print on.
+<<[[Setting]] methods>>=
+def set(self, value: typing.Any, conf: "Config" = None):
+  """
+  Stores `value` as the setting's value in `conf` (by default the default 
+  config file), a secret in the keyring; `None` removes it. Raises 
+  `SettingError` for a value the setting cannot use, or that the keyring 
+  refuses.
+  """
+  if conf is None:
+    conf = Config()
+    conf.read_config(default_conf_file(), writeback=True)
+  if value is None:
+    try:
+      warning = remove_setting(conf, self.name)
+    except KeyError:
+      warning = None
+  else:
+    value = self.parse(value, self.name, conf)
+    if value is None:
+      raise SettingError(f"{self.name} cannot be set to no value")
+    warning = store_setting(conf, self.name, value, self.secret,
+                            self.env_names)
+  if warning:
+    logging.getLogger(__name__).warning(warning)
+@
+
+Let's verify a secret's way through the keyring and back, that the variable 
+still wins, and that an entry removed outside the program is an error.
+<<test functions>>=
+def test_setting_secret(isolated_conf_file, isolated_keyring, monkeypatch):
+  monkeypatch.delenv("TYPERCONF_TEST_PW", raising=False)
+  password = Settings().setting("credentials.password", secret=True,
+                                env="TYPERCONF_TEST_PW")
+  service = typerconf.dirs.appname
+  password.set("hunter2")
+  assert json.loads(isolated_conf_file.read_text()) == {"credentials": {
+    "password": {"keyring": {"service": service,
+                             "username": "credentials.password"}}}}
+  assert isolated_keyring.get_password(service, "credentials.password") == \
+    "hunter2"
+  assert password.get_with_source() == \
+    ("hunter2", Source("keyring", "credentials.password in the keyring"))
+  monkeypatch.setenv("TYPERCONF_TEST_PW", "from env")
+  assert password.get() == "from env"
+  monkeypatch.delenv("TYPERCONF_TEST_PW")
+
+  isolated_keyring.delete_password(service, "credentials.password")
+  with pytest.raises(SettingError) as error:
+    password.get()
+  assert str(error.value) == \
+    "credentials.password is not in the keyring any more; set it again"
+
+  password.set("again")
+  password.set(None)
+  assert json.loads(isolated_conf_file.read_text()) == {"credentials": {}}
+  assert isolated_keyring.get_password(service, "credentials.password") \
+    is None
+@
+
+A value that an earlier version stored in the file is still read, and 
+setting it again moves it to the keyring.
+<<test functions>>=
+def test_setting_secret_in_the_file(isolated_conf_file, isolated_keyring):
+  isolated_conf_file.write_text(json.dumps({"token": "old"}))
+  token = Settings().setting("token", secret=True)
+  assert token.get_with_source() == \
+    ("old", Source("file", f"token in {isolated_conf_file}"))
+  token.set("new")
+  assert "new" not in isolated_conf_file.read_text()
+  assert token.get() == "new"
+@
+
+Without a keyring the secret is stored in the file, which only the user may 
+read, and a warning says so and what to do instead.
+<<test functions>>=
+def test_setting_secret_without_keyring(isolated_conf_file, caplog):
+  keyring.set_keyring(keyring.backends.fail.Keyring())
+  token = Settings().setting("token", secret=True, env="TYPERCONF_TEST_T")
+  old_umask = os.umask(0o002)
+  try:
+    with caplog.at_level(logging.WARNING):
+      token.set("t0ken")
+  finally:
+    os.umask(old_umask)
+  assert json.loads(isolated_conf_file.read_text()) == {"token": "t0ken"}
+  assert stat.S_IMODE(isolated_conf_file.stat().st_mode) == 0o600
+  assert caplog.messages == [
+    f"there is no keyring backend, so token is stored in "
+    f"{isolated_conf_file} (mode 600). Prefer setting TYPERCONF_TEST_T and "
+    f"removing it from the file: {typerconf.dirs.appname} config token -u"]
+  assert token.get() == "t0ken"
+@
+
+Without the package [[keyring]] it is the same, with another reason, and a 
+secret that is in a keyring cannot be read.
+<<test functions>>=
+def test_setting_secret_without_keyring_package(isolated_conf_file,
+                                                monkeypatch, caplog):
+  token = Settings().setting("token", secret=True)
+  token.set("in the keyring")
+  monkeypatch.setitem(sys.modules, "keyring", None)
+  with pytest.raises(SettingError) as error:
+    token.get()
+  assert str(error.value) == \
+    "token is in the keyring, but typerconf[keyring] is not installed"
+  other = Settings().setting("other", secret=True)
+  with caplog.at_level(logging.WARNING):
+    other.set("plain")
+  assert caplog.messages == [
+    f"typerconf[keyring] is not installed, so other is stored in "
+    f"{isolated_conf_file} (mode 600); "
+    f"{typerconf.dirs.appname} config other -u removes it"]
+@
+
+A keyring that refuses, a locked one say, is an error, not a reason to 
+write the secret to the file: the user has a keyring and expects it to be 
+used.
+We cannot lock the test's keyring, so we inject the refusal into a backend 
+of the same kind.
+<<test functions>>=
+class LockedKeyring(keyrings.alt.file.PlaintextKeyring):
+  def set_password(self, service, username, password):
+    raise keyring.errors.KeyringLocked("the keyring is locked")
+
+def test_setting_secret_locked_keyring(isolated_conf_file, tmp_path):
+  locked = LockedKeyring()
+  locked.file_path = str(tmp_path / "locked.cfg")
+  keyring.set_keyring(locked)
+  token = Settings().setting("token", secret=True)
+  with pytest.raises(SettingError) as error:
+    token.set("t0ken")
+  assert str(error.value) == \
+    "cannot store token in the keyring: the keyring is locked"
+  assert not isolated_conf_file.exists()
+<<test imports>>=
+import os
+import stat
+@
+
 \section{The [[config]] command}\label{ConfigCmd}
 
 We will provide the [[config]] command as outlined above.
@@ -3213,13 +3614,21 @@ temporary file go there (\cref{writeback,ConfigFile}).
 The message of the [[OSError]] names the file.
 In both cases the file is unchanged, since [[.set]] raises before it writes 
 back.
+A secret goes to the keyring (\cref{SettingSecrets}), which may refuse it, 
+and when it has to go to the file instead, the command warns.
 <<set [[values]] at [[path]] or exit with an error>>=
 try:
-  conf.set(path, values)
+  warning = store_setting(conf, path, values,
+                          bool(declared and declared.secret),
+                          declared.env_names if declared else ())
+except SettingError as err:
+  config_error(err)
 except KeyError as err:
   config_error(f"cannot set {path}: {err.args[0]}")
 except OSError as err:
   config_error(f"cannot set {path}: {err}")
+if warning:
+  print(f"config: warning: {warning}", file=sys.stderr)
 @
 
 Let's verify that both commands print one line on stderr and exit with 
@@ -3327,11 +3736,13 @@ try:
 except KeyError:
   config_error(f"no such key: {path}")
 try:
-  conf.set(path, None)
+  warning = remove_setting(conf, path)
 except KeyError as err:
   config_error(f"cannot unset {path}: {err.args[0]}")
 except OSError as err:
   config_error(f"cannot unset {path}: {err}")
+if warning:
+  print(f"config: warning: {warning}", file=sys.stderr)
 @
 
 Let's verify both commands: [[--unset]] removes the entry, keeping its
@@ -3520,7 +3931,9 @@ max_read = 300000 (from max_read in ~/.config/scholar/config.json)
 user_agent = scholar/1.29 (default)
 email is not set (SCHOLAR_EMAIL, or email in the file)
 \end{minted}
-A setting that is not set names the places where the user can set it.
+A setting that is not set names the places where the user can set it, and 
+a secret that is still in the file says how to move it to the keyring 
+(\cref{SettingSecrets}).
 A value that cannot be used is shown as the error, since the program would 
 fail on it, and listing the settings is where the user looks for the 
 reason.
@@ -3542,6 +3955,9 @@ def setting_line(setting: Setting, conf: Config) -> str:
   shown = shown_value(setting, value)
   if source.kind == "default":
     return f"{setting.name} = {shown} (default)"
+  if source.kind == "file" and setting.secret:
+    return (f"{setting.name} = {shown} (from {source}; "
+            f"set it again to move it to the keyring)")
   return f"{setting.name} = {shown} (from {source})"
 @
 
@@ -4082,6 +4498,54 @@ def config_argparse(args: argparse.Namespace):
   config_cmd(args.path, args.set, args.unset, args.list_settings)
 @
 
+The command stores a secret in the keyring and a mark in the file, shows 
+neither the value nor the mark, and removes both.
+A family's members are secrets too, and the marks of its members are 
+members, not objects to list or complete into.
+<<test functions>>=
+def test_config_cmd_secrets(isolated_conf_file, isolated_keyring, capsys):
+  service = typerconf.dirs.appname
+  for run in config_cmd_runners(capsys, out=True):
+    isolated_conf_file.write_text("{}")
+    setting("credentials.password", secret=True)
+    setting_family("tokens", secret=True, help="API tokens")
+    assert run(["credentials.password", "-s", "hunter2"]) == (0, "", "")
+    assert run(["tokens.github", "-s", "gh"]) == (0, "", "")
+    assert "hunter2" not in isolated_conf_file.read_text()
+    assert run([]) == (0, "credentials.password = (in the keyring)\n"
+                          "tokens.github = (in the keyring)\n", "")
+    assert run(["--settings"])[1].splitlines()[1:] == [
+      "credentials.password = (hidden: a secret) "
+      "(from credentials.password in the keyring)",
+      "tokens.github = (hidden: a secret) (from tokens.github in the keyring)",
+      "    API tokens"]
+    assert completions(typer_config_cli(isolated_conf_file), "tokens.") == ["tokens.github"]
+    assert run(["credentials.password", "-u"]) == (0, "", "")
+    assert run(["tokens.github", "-u"]) == (0, "", "")
+    assert isolated_keyring.get_password(service, "tokens.github") is None
+    assert isolated_keyring.get_password(service, "credentials.password") \
+      is None
+@
+
+A secret that an earlier version stored in the file is hidden, and the 
+listing says how to move it.
+Without a keyring, the command warns as the library does.
+<<test functions>>=
+def test_config_cmd_secret_in_the_file(isolated_conf_file, capsys):
+  for run in config_cmd_runners(capsys, out=True):
+    isolated_conf_file.write_text(json.dumps({"token": "old"}))
+    setting("token", secret=True)
+    assert run([]) == (0, "token = (hidden: a secret)\n", "")
+    assert run(["--settings"])[1].splitlines()[1:] == [
+      f"token = (hidden: a secret) (from token in {isolated_conf_file}; "
+      f"set it again to move it to the keyring)"]
+    keyring.set_keyring(keyring.backends.fail.Keyring())
+    assert run(["token", "-s", "new"]) == (0, "", 
+      f"config: warning: there is no keyring backend, so token is stored in "
+      f"{isolated_conf_file} (mode 600); "
+      f"{typerconf.dirs.appname} config token -u removes it\n")
+@
+
 \subsection{Testing the config command}
 
 First, the values: a number on the command line is stored as a string, and 
@@ -4345,7 +4809,9 @@ def complete_command_path(initial_path: str, conf_path: str = None,
   what the setting means; the others are strings.
   """
   try:
-    paths = list(complete_path(initial_path, load_command_config(conf_path)))
+    conf = load_command_config(conf_path)
+    paths = [path for path in complete_path(initial_path, conf)
+             if not inside_keyring_mark(conf, path)]
   except (ValueError, OSError):
     paths = []
   <<add the declared names that start with [[initial_path]] to [[paths]]>>
@@ -4353,6 +4819,8 @@ def complete_command_path(initial_path: str, conf_path: str = None,
   return paths
 @
 
+The parts of the mark of a secret are not paths to offer 
+(\cref{SettingSecrets}).
 After the paths in the file come the declared settings that the file lacks, 
 since a user who completes a path is often looking for a setting to set.
 For a family we offer the prefix, which shows the user where the members 
@@ -4502,7 +4970,7 @@ def print_config(conf: Config, path: str = "", settings: "Settings" = None):
   Optional `path` is prepended. Values of settings declared in `settings` 
   are shown as their declarations redact them.
   """
-  if not isinstance(conf, dict):
+  if not isinstance(conf, dict) or is_keyring_mark(conf):
     <<print the leaf of the config tree>>
     return
   for key in conf.keys():
@@ -4542,9 +5010,13 @@ redacts it, as in the listing of the settings (\cref{ConfigSettings}):
 pasted into a bug report.
 A leaf that the registry's credential policy covers is hidden 
 (\cref{SettingRegistry}).
+The mark of a secret is a leaf too, though an object, and shows only that 
+the secret is in the keyring (\cref{SettingSecrets}).
 <<redact [[conf]] if [[path]] is a setting that says how>>=
 declared = settings.find(path) if settings else None
-if declared and declared.redact:
+if is_keyring_mark(conf):
+  conf = "(in the keyring)"
+elif declared and declared.redact:
   conf = redacted(declared, conf)
 elif settings and settings.hides(path, conf):
   conf = settings.credential_hidden

@@ -228,12 +228,31 @@ whose name looks like a credential (`scopus.api_key`, `token`,
 `dbpassword`, but not `monkey`) is refused by `--set`, with advice to
 use the environment, and hidden when the config is shown, as is a list
 that holds such a name. Its arguments give the program's own refusal,
-hidden text and rule. The command uses the settings declared when it
-runs, so modules can declare theirs after the command is added;
-`settings=` gives it a registry of its own (`config.Settings()`). The
-settings read the default config file (see above), so a program whose
-settings are in another file chooses it with `config.set_conf_file`: the
-`conf_path` of `add_config_cmd` changes only the file of the command.
+hidden text and rule. A password or token that the program needs is
+better declared as a secret:
+
+``` python
+PASSWORD = config.setting("credentials.password", env="KTH_PASSWD",
+                          secret=True, help="KTH password")
+```
+
+Then `config credentials.password -s ...` (or `PASSWORD.set(...)`)
+stores the value in the user's keyring, under the program's name, and
+only a mark in the file; the listings show that it is in the keyring,
+never the value, and `--unset` removes both. Reading goes the
+environment variable, the keyring, then a plain value an earlier version
+left in the file, which `--settings` points out, then the default. This
+needs the extra `typerconf[keyring]`. Without it, or without a keyring
+backend, the value is stored in the file, which only the user can read,
+with a warning that recommends the environment variable instead. A
+family can be secret too, `setting_family("tokens", secret=True)`.
+
+The command uses the settings declared when it runs, so modules can
+declare theirs after the command is added; `settings=` gives it a
+registry of its own (`config.Settings()`). The settings read the default
+config file (see above), so a program whose settings are in another file
+chooses it with `config.set_conf_file`: the `conf_path` of
+`add_config_cmd` changes only the file of the command.
 
 A command-line option can fall back to a setting, so its help text,
 environment variable and default are written once. With `typer`, the
