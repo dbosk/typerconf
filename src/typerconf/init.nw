@@ -1394,8 +1394,11 @@ arguments of a command-line option that falls back to the setting.
 
 This section covers the declaration and the reading: a setting 
 ([[Setting]], \cref{SettingClass}), its types (\cref{SettingTypes}), 
-families of settings under a common prefix (\cref{SettingFamily}) and the 
-registry that collects the declarations (\cref{SettingRegistry}).
+families of settings under a common prefix (\cref{SettingFamily}), the 
+registry that collects the declarations (\cref{SettingRegistry}) and the 
+command-line options that fall back to a setting (\cref{SettingOptions}).
+The [[config]] command then lists and checks the declared settings 
+(\cref{ConfigSettings}).
 
 \subsection{A setting and where its value comes from}\label{SettingClass}
 
@@ -2003,6 +2006,226 @@ def test_settings_registry():
   assert typerconf.settings.find("email") is email
   family = setting_family("tui.keys")
   assert [s.name for s in typerconf.settings] == ["email", "tui.keys"]
+@
+
+
+\subsection{Command-line options that fall back to a setting}%
+\label{SettingOptions}
+
+Many settings are also options: [[--max-read]] wins over [[max_read]] in 
+the file, which wins over the default.
+Without help, the program writes the option's help text, the order of the 
+sources and the default once more, next to the declaration of the setting.
+Instead, the setting gives the keyword arguments of the option, for Typer:
+\begin{minted}{python}
+def ask(max_read: Annotated[int, typer.Option(**MAX_READ.opt_kwargs())]):
+  ...
+\end{minted}
+and for [[argparse]]:
+\begin{minted}{python}
+parser.add_argument("--max-read", **MAX_READ.opt_kwargs(typerconf.ARGPARSE))
+args = parser.parse_args()
+max_read = MAX_READ.resolve(args.max_read)
+\end{minted}
+
+The two differ in how the default reaches the function.
+In both cases the function's own default must not be the setting's value, 
+since a default is evaluated when the function is defined, at import, which 
+is too early to read the file (\cref{DefaultConfFile}).
+Typer can compute the default itself, when the command runs: it takes the 
+environment variable ([[envvar]]) and otherwise calls [[default_factory]], 
+only when the option is not given, and not to show the help, which instead 
+shows the text of [[show_default]].
+So under Typer the function gets the final value and has no default of its 
+own.
+[[argparse]] has neither, so its default is [[None]] and the program 
+resolves the value after parsing, with [[resolve]] (\cref{SettingClass}).
+A library function that has no command line does the same:
+[[def ask(max_read=None): max_read = MAX_READ.resolve(max_read)]].
+<<constants>>=
+TYPER = "typer"
+ARGPARSE = "argparse"
+<<[[Setting]] methods>>=
+def opt_kwargs(self, parser: str = TYPER) -> dict:
+  """
+  Returns the keyword arguments of a command-line option whose value falls 
+  back to the setting: for `typer.Option` if `parser` is `TYPER` (the 
+  default), for argparse's `add_argument` if it is `ARGPARSE`.
+
+  Under Typer the command gets the value of the setting when the option is 
+  not given. Under argparse the option's value is None then, and the program 
+  passes it to `.resolve`.
+  """
+  if parser == TYPER:
+    <<return the keyword arguments for [[typer.Option]]>>
+  if parser == ARGPARSE:
+    <<return the keyword arguments for [[add_argument]]>>
+  raise ValueError(f"parser must be TYPER or ARGPARSE, not {parser!r}")
+@
+
+Both help texts say where the value comes from without the option.
+We describe the default rather than compute it, since computing it may be 
+expensive and the help is shown more often than the default is needed; a 
+computed default is \enquote{its default}.
+<<[[Setting]] methods>>=
+def fallback_text(self, with_env: bool = True) -> str:
+  """
+  Describes where the value comes from when it is not given on the command 
+  line, e.g. `SCHOLAR_MAX_READ, else max_read in the config file, else 7`.
+  """
+  sources = []
+  if with_env and self.env:
+    sources.append(self.env)
+  sources.append(f"{self.name} in the config file")
+  if callable(self.default):
+    sources.append("its default")
+  elif self.default is not None:
+    sources.append(str(self.default))
+  return ", else ".join(sources)
+@
+
+Typer shows the environment variable by itself, so its default text leaves 
+it out.
+The value from the command line or the variable is converted by Typer, from 
+the type of the parameter, but not checked, so we check it in the option's 
+callback.
+An error in either place, or in the file, becomes Typer's 
+[[BadParameter]]: a usage error naming the option, with exit status~2, 
+rather than a traceback.
+<<return the keyword arguments for [[typer.Option]]>>=
+kwargs = {"help": self.help,
+          "default_factory": self.__typer_default,
+          "show_default": self.fallback_text(with_env=False),
+          "callback": self.__typer_check}
+if self.env:
+  kwargs["envvar"] = self.env
+return kwargs
+<<[[Setting]] methods>>=
+def __typer_default(self):
+  try:
+    return self.get()
+  except SettingError as err:
+    raise typer.BadParameter(str(err))
+
+def __typer_check(self, value):
+  if value is not None:
+    try:
+      self.check(value)
+    except ValueError as err:
+      raise typer.BadParameter(str(err))
+  return value
+@
+
+Under [[argparse]] we convert and check in the option's type function.
+It must raise [[ArgumentTypeError]]: for a [[ValueError]], [[argparse]] 
+replaces our message by \enquote{invalid value}.
+The help names all sources, since [[argparse]] shows no variable, and its 
+help is a format string, so a [[%]] in our text must be doubled.
+<<return the keyword arguments for [[add_argument]]>>=
+help = f"{self.help} (default: {self.fallback_text()})".strip()
+return {"help": help.replace("%", "%%"),
+        "type": self.__argparse_type,
+        "default": None}
+<<[[Setting]] methods>>=
+def __argparse_type(self, text: str):
+  try:
+    return self.parse(text)
+  except SettingError as err:
+    raise argparse.ArgumentTypeError(str(err))
+@
+
+Let's verify that the four sources win in turn under Typer, that the 
+setting's check applies to the command line and the variable, that a bad 
+value in the file is a usage error, and that the help shows where the value 
+comes from without computing the default.
+Typer draws its errors in a box whose lines it breaks at the width of the 
+terminal, so we join the words before we look for a message.
+<<test functions>>=
+def test_setting_option_typer(isolated_conf_file, monkeypatch):
+  monkeypatch.delenv("TYPERCONF_TEST_N", raising=False)
+  n, calls = counted_setting()
+  cli = typer.Typer()
+  @cli.command()
+  def show(value: Annotated[int, typer.Option("--n", **n.opt_kwargs())]):
+    print(f"n = {value}")
+
+  help_text = words(runner.invoke(cli, ["--help"]).output)
+  assert "the n" in help_text
+  assert "n in the config file, else its default" in help_text
+  assert "TYPERCONF_TEST_N" in help_text
+  assert calls == []
+
+  assert runner.invoke(cli, []).output == "n = 7\n"
+  isolated_conf_file.write_text(json.dumps({"n": "5"}))
+  assert runner.invoke(cli, []).output == "n = 5\n"
+  monkeypatch.setenv("TYPERCONF_TEST_N", "3")
+  assert runner.invoke(cli, []).output == "n = 3\n"
+  assert runner.invoke(cli, ["--n", "1"]).output == "n = 1\n"
+  assert calls == ["called"]
+
+  for argv in [["--n", "-1"], []]:
+    monkeypatch.setenv("TYPERCONF_TEST_N", "-2")
+    result = runner.invoke(cli, argv)
+    assert result.exit_code == 2
+    assert "must be above 0" in words(result.stderr)
+
+  monkeypatch.delenv("TYPERCONF_TEST_N")
+  isolated_conf_file.write_text(json.dumps({"n": "x"}))
+  result = runner.invoke(cli, [])
+  assert result.exit_code == 2
+  assert 'must be an integer, not "x"' in words(result.stderr)
+@
+
+The tests of options share a setting whose default counts its calls, and 
+a way to read text that Typer has broken into lines.
+<<test functions>>=
+def counted_setting():
+  calls = []
+  def default():
+    calls.append("called")
+    return 7
+  def positive(value):
+    if value <= 0:
+      raise ValueError("must be above 0")
+  n = Settings().setting("n", env="TYPERCONF_TEST_N", type=int,
+                         default=default, validate=positive, help="the n")
+  return n, calls
+
+def words(text):
+  return " ".join(text.replace("│", " ").split())
+<<test imports>>=
+from typing import Annotated
+@
+
+Under [[argparse]] the program resolves the value itself, and errors in the 
+option's value are [[argparse]]'s usage errors, with our message.
+<<test functions>>=
+def test_setting_option_argparse(isolated_conf_file, monkeypatch, capsys):
+  monkeypatch.delenv("TYPERCONF_TEST_N", raising=False)
+  n, calls = counted_setting()
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--n", **n.opt_kwargs(ARGPARSE))
+
+  assert "the n (default: TYPERCONF_TEST_N, else n in the config file, " \
+         "else its default)" in words(parser.format_help())
+  assert calls == []
+
+  assert n.resolve(parser.parse_args([]).n) == 7
+  isolated_conf_file.write_text(json.dumps({"n": 5}))
+  assert n.resolve(parser.parse_args([]).n) == 5
+  monkeypatch.setenv("TYPERCONF_TEST_N", "3")
+  assert n.resolve(parser.parse_args([]).n) == 3
+  assert n.resolve(parser.parse_args(["--n", "1"]).n) == 1
+
+  for value, message in [("x", 'n must be an integer, not "x"'),
+                         ("-1", "n: must be above 0")]:
+    with pytest.raises(SystemExit) as exit_info:
+      parser.parse_args(["--n", value])
+    assert exit_info.value.code == 2
+    assert message in capsys.readouterr().err
+
+  with pytest.raises(ValueError):
+    n.opt_kwargs("click")
 @
 
 
