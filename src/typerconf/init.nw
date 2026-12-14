@@ -12,6 +12,7 @@ import filelock
 import io
 import json
 import logging
+import math
 import os
 import pathlib
 import sys
@@ -1477,6 +1478,7 @@ class Setting:
     <<[[Setting]] arguments doc>>
     """
     check_setting_type(type)
+    <<convert a constant [[default]] to [[type]]>>
     self.name = name
     self.env = env
     self.type = type
@@ -1507,6 +1509,18 @@ cost out of every run that has one.
 This also lets a light module declare settings whose defaults live in heavy 
 ones, which it then imports only inside the function.
 
+A constant default is converted to the type when the setting is declared, 
+so that the program gets the setting's type from every source, and a default 
+that cannot be converted is a mistake that shows when the module is 
+imported, not when a user happens to need the default.
+<<convert a constant [[default]] to [[type]]>>=
+if default is not None and not callable(default):
+  try:
+    default = convert_setting_value(default, type)
+  except ValueError as err:
+    raise SettingError(f"the default of {name} {err}") from None
+@
+
 Reading walks through the sources in order.
 <<[[Setting]] methods>>=
 def get_with_source(self, conf: "Config" = None) -> typing.Tuple[
@@ -1532,11 +1546,11 @@ def get(self, conf: "Config" = None) -> typing.Any:
   return self.get_with_source(conf)[0]
 @
 
-An empty environment variable counts as not set.
+An empty environment variable, or one of only spaces, counts as not set.
 That is the convention of most programs, and it lets a user override a 
 variable set elsewhere with [[SCHOLAR_EMAIL= scholar ...]].
 <<return the value of [[self.env]] if it is set>>=
-if self.env and os.environ.get(self.env, ""):
+if self.env and os.environ.get(self.env, "").strip():
   source = Source("env", self.env)
   return self.parse(os.environ[self.env], source.where, conf), source
 @
@@ -1567,9 +1581,21 @@ The default is the program's own value, so we take it as it is.
 A function that returns [[None]] means that there is no default after all, 
 for instance a proxy that depends on the network.
 <<return the default if there is one>>=
-default = self.default() if callable(self.default) else self.default
+default = self.default_value()
 if default is not None:
   return default, Source("default", "default")
+@
+
+A program that would rather warn about a bad value and go on, than fail, 
+needs the default by itself, so it is a method of its own.
+<<[[Setting]] methods>>=
+def default_value(self) -> typing.Any:
+  """
+  Returns the default of the setting, calling it if it is a function, or None 
+  if there is none. A program that catches `SettingError` from `.get` can 
+  fall back to it.
+  """
+  return self.default() if callable(self.default) else self.default
 @
 
 A command-line option wins over all three sources.
@@ -1591,6 +1617,8 @@ checks it.
 The two steps fail with different messages: a value of the wrong type says 
 what type was wanted, while [[validate]] says what is wrong with the value, 
 so we keep its message and only say where the value came from.
+The message of a wrong type shows the value, except for a setting that 
+redacts its values, since showing them is what the redaction prevents.
 We check family members with the family's function, which needs more than 
 the value (\cref{SettingFamily}).
 <<[[Setting]] methods>>=
@@ -1605,6 +1633,8 @@ def parse(self, value: typing.Any, where: str = None,
   try:
     value = convert_setting_value(value, self.type)
   except ValueError as err:
+    if self.redact:
+      err = f"must be {SETTING_TYPES[self.type]}"
     raise SettingError(f"{where} {err}") from None
   try:
     self.check(value, conf)
@@ -1654,6 +1684,10 @@ def test_setting_sources(isolated_conf_file, monkeypatch):
   assert n.get_with_source() == (3, Source("env", "TYPERCONF_TEST_N"))
   monkeypatch.setenv("TYPERCONF_TEST_N", "")
   assert n.get() == 5
+  monkeypatch.setenv("TYPERCONF_TEST_N", "  ")
+  assert n.get() == 5
+  assert n.default_value() == 7
+  assert Settings().setting("e").get(Config({"e": ""})) == ""
 
   assert n.resolve(1) == 1
   assert n.resolve(None) == 5
@@ -1744,6 +1778,8 @@ A JSON float with no fraction counts as an integer, since [[3e5]] in a file
 is written as a float but meant as the number.
 Python counts [[True]] as an integer, which no user means, so we exclude 
 Booleans from the numbers.
+A float must be finite: Python reads [[inf]] and [[nan]], but JSON has no 
+such numbers, so other programs could not read the file we wrote.
 For Booleans, Python's own [[bool]] would not do, since [[bool("off")]] is 
 [[True]]: we accept the words that people use for both values, in any case.
 <<constants>>=
@@ -1768,11 +1804,9 @@ def convert_setting_value(value: typing.Any, type_) -> typing.Any:
     elif number and float(value).is_integer():
       return int(value)
   elif type_ is float:
-    if isinstance(value, str):
-      with contextlib.suppress(ValueError):
+    with contextlib.suppress(ValueError, TypeError):
+      if (isinstance(value, str) or number) and math.isfinite(float(value)):
         return float(value)
-    elif number:
-      return float(value)
   elif isinstance(value, str):
     return value
   raise ValueError(f"must be {SETTING_TYPES[type_]}, "
@@ -1786,6 +1820,7 @@ values, and those that should not.
   (str, "x", "x"), (int, "5", 5), (int, 5, 5), (int, 3e5, 300000),
   (float, "2.5", 2.5), (float, 2, 2.0), (bool, "off", False),
   (bool, "Yes", True), (bool, True, True), (bool, "0", False),
+  (bool, " on ", True), (float, 2.5, 2.5),
 ])
 def test_setting_types(type_, stored, expected):
   value = Settings().setting("v", type=type_).get(Config({"v": stored}))
@@ -1797,6 +1832,8 @@ def test_setting_types(type_, stored, expected):
   (int, 2.5, "an integer, not 2.5"), (float, "x", 'a number, not "x"'),
   (bool, "maybe", 'true or false, not "maybe"'), (str, 5, "a string, not 5"),
   (str, ["a"], 'a string, not ["a"]'),
+  (float, "inf", 'a number, not "inf"'), (float, "nan", 'a number, not "nan"'),
+  (float, float("inf"), "a number, not Infinity"),
 ])
 def test_setting_type_errors(type_, stored, wanted):
   v = Settings().setting("v", type=type_)
@@ -1807,6 +1844,28 @@ def test_setting_type_errors(type_, stored, wanted):
 def test_setting_type_must_be_known():
   with pytest.raises(TypeError):
     Settings().setting("v", type=list)
+@
+
+A constant default is converted when the setting is declared, so that it has 
+the setting's type like any other value, and a default that cannot be is a 
+mistake in the program that shows at once.
+<<test functions>>=
+def test_setting_constant_default():
+  assert Settings().setting("n", type=int, default="5").get(Config()) == 5
+  with pytest.raises(SettingError) as error:
+    Settings().setting("n", type=int, default="five")
+  assert str(error.value) == 'the default of n must be an integer, not "five"'
+@
+
+The error for a value of the wrong type shows the value, which helps the user 
+find it, unless the setting redacts its values: then the value is what we 
+must not show.
+<<test functions>>=
+def test_setting_error_hides_redacted_value():
+  proxy = Settings().setting("proxy", redact=lambda url: "***")
+  with pytest.raises(SettingError) as error:
+    proxy.get(Config({"proxy": ["http://user:secret@host"]}))
+  assert str(error.value) == "proxy in the config must be a string"
 @
 
 \subsection{Families of settings}\label{SettingFamily}
@@ -1886,6 +1945,7 @@ def test_setting_family():
   assert keys.covers("tui.keys.keep")
   assert not keys.covers("tui.keys")
   assert not keys.covers("tui.keysx.a")
+  assert not keys.covers("tui.keys.")
   assert declared.find("tui.keys") is None
 @
 
@@ -1968,6 +2028,11 @@ def test_settings_find_nested_families():
   assert member.family.name == "hr.periods"
   assert member.get(Config({"hr": {"periods": {"p1": "3"}}})) == 3
   assert declared.find("hr.manager").family.name == "hr"
+
+  reversed_order = Settings()
+  reversed_order.setting_family("hr.periods", type=int)
+  reversed_order.setting_family("hr")
+  assert reversed_order.find("hr.periods.p1").family.name == "hr.periods"
 @
 
 The default registry and the functions that declare into it are 
@@ -2093,9 +2158,9 @@ it out.
 The value from the command line or the variable is converted by Typer, from 
 the type of the parameter, but not checked, so we check it in the option's 
 callback.
-An error in either place, or in the file, becomes Typer's 
-[[BadParameter]]: a usage error naming the option, with exit status~2, 
-rather than a traceback.
+An error in either place, a bad value in the file, or a file that cannot be 
+read or is not valid JSON, becomes Typer's [[BadParameter]]: a usage error 
+naming the option, with exit status~2, rather than a traceback.
 <<return the keyword arguments for [[typer.Option]]>>=
 kwargs = {"help": self.help,
           "default_factory": self.__typer_default,
@@ -2108,7 +2173,7 @@ return kwargs
 def __typer_default(self):
   try:
     return self.get()
-  except SettingError as err:
+  except (ValueError, OSError) as err:
     raise typer.BadParameter(str(err))
 
 def __typer_check(self, value):
@@ -2178,10 +2243,16 @@ def test_setting_option_typer(isolated_conf_file, monkeypatch):
   result = runner.invoke(cli, [])
   assert result.exit_code == 2
   assert 'must be an integer, not "x"' in words(result.stderr)
+
+  isolated_conf_file.write_text("not JSON")
+  result = runner.invoke(cli, [])
+  assert result.exit_code == 2
+  assert "could not be decoded" in words(result.stderr)
 @
 
 The tests of options share a setting whose default counts its calls, and 
-a way to read text that Typer has broken into lines.
+a way to read text that Typer has broken into lines, between the vertical 
+bars ([[\u2502]]) of its box.
 <<test functions>>=
 def counted_setting():
   calls = []
@@ -2196,7 +2267,7 @@ def counted_setting():
   return n, calls
 
 def words(text):
-  return " ".join(text.replace("│", " ").split())
+  return " ".join(text.replace("\u2502", " ").split())
 <<test imports>>=
 from typing import Annotated
 @
@@ -2230,6 +2301,23 @@ def test_setting_option_argparse(isolated_conf_file, monkeypatch, capsys):
 
   with pytest.raises(ValueError):
     n.opt_kwargs("click")
+@
+
+The help says what the default is when it is a constant, and leaves the 
+variable out for Typer, which shows it by itself; a [[%]] in the help reaches 
+the user as it is.
+<<test functions>>=
+def test_setting_fallback_text():
+  n = Settings().setting("n", env="N_ENV", type=int, default=7)
+  assert n.fallback_text() == "N_ENV, else n in the config file, else 7"
+  assert n.opt_kwargs()["show_default"] == "n in the config file, else 7"
+  assert Settings().setting("m").fallback_text() == "m in the config file"
+
+  share = Settings().setting("share", type=float, help="share in %")
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--share", **share.opt_kwargs(ARGPARSE))
+  assert "share in % (default: share in the config file)" in \
+    words(parser.format_help())
 @
 
 
@@ -2311,7 +2399,7 @@ def load_command_config(conf_path: str = None) -> Config:
 
 Now we can construct the function that will do the actual work.
 <<define [[config_cmd]] function>>=
-<<argument definitions for [[config_cmd]]>>
+<<definitions for [[config_cmd]]>>
 
 def config_cmd(path: Annotated[str, path_arg] = "",
                values: Annotated[typing.List[str], value_arg] = [],
@@ -2637,6 +2725,10 @@ The settings come from a registry, by default the default one,
 (`--settings`) and checks the values it sets against; by default, the 
 default registry `settings`. With `strict`, the command refuses to set a 
 path that is not declared.
+
+The settings themselves read the default config file; a program whose 
+settings are in another file chooses it with `set_conf_file`, since with 
+`conf_path` only this command would use that file.
 @
 
 We look the default registry up when the command runs, not when it is 
@@ -2652,7 +2744,7 @@ def default_settings() -> "Settings":
   Returns the default registry of declared settings, `settings`.
   """
   return settings
-<<argument definitions for [[config_cmd]]>>=
+<<definitions for [[config_cmd]]>>=
 def declared_settings():
   return settings if settings is not None else default_settings()
 @
@@ -2662,7 +2754,7 @@ def declared_settings():
 [[config --settings]] shows every declared setting, in the order of the 
 declarations: its value and where the value comes from, or where it could 
 come from if it is not set, and then what it means.
-<<argument definitions for [[config_cmd]]>>=
+<<definitions for [[config_cmd]]>>=
 settings_opt = typer.Option("--settings",
                             help=<<[[config]] settings arg doc>>)
 <<[[config]] settings arg doc>>=
@@ -2687,11 +2779,7 @@ def print_settings(registry: "Settings", conf: Config):
     print("No settings are declared.")
   for item in declared:
     if isinstance(item, SettingFamily):
-      members = family_members(item, conf)
-      for name in members:
-        print(setting_line(item[name], conf))
-      if not members:
-        print(setting_line(item["<...>"], conf))
+      <<print the members of the family [[item]]>>
     else:
       print(setting_line(item, conf))
     if item.help:
@@ -2739,10 +2827,47 @@ def shown_value(setting: Setting, value: typing.Any) -> str:
   Returns the text that shows `value` of `setting` to a user.
   """
   if setting.redact:
-    return setting.redact(value)
+    return redacted(setting, value)
   if isinstance(value, str):
     return value
   return json.dumps(value)
+@
+
+A redact function is the program's, and it may fail on a value it did not 
+expect, a hand-written one for instance.
+Then we hide the value rather than show it: the function exists because the 
+value must not be shown.
+We catch every exception, since we cannot know what a failing function 
+raises, and the alternative is to fail open.
+<<helper functions>>=
+def redacted(setting: Setting, value: typing.Any) -> str:
+  """
+  Returns `value` as the redact function of `setting` shows it, or a text 
+  saying that it is hidden if the function fails.
+  """
+  try:
+    return str(setting.redact(value))
+  except Exception:
+    return "(hidden: it cannot be shown)"
+@
+
+A member of a family may also be declared on its own, or belong to a family 
+nested in this one.
+Then that declaration describes it, with its own type and redaction, and 
+lists it, so the family leaves it out.
+We find the most specific declaration as the command does when it sets a 
+value (\cref{SettingRegistry}).
+A family with no member to show still shows a line with a placeholder, so 
+that the user sees where its members go.
+<<print the members of the family [[item]]>>=
+shown = 0
+for name in family_members(item, conf):
+  member = registry.find(f"{item.name}.{name}")
+  if member.family is item:
+    print(setting_line(member, conf))
+    shown += 1
+if not shown:
+  print(setting_line(item["<...>"], conf))
 @
 
 The members of a family are those the program names and those the file 
@@ -2792,6 +2917,7 @@ def test_config_cmd_lists_settings(isolated_conf_file, monkeypatch, capsys):
   setting("email", env="TYPERCONF_TEST_EMAIL", help="contact address")
   setting("proxy", redact=lambda url: "http://***@" + url.split("@")[-1])
   setting("max_read", type=int, default=200000, help="characters to read")
+  setting("fetch", type=bool, default=False)
   setting("view", env="TYPERCONF_TEST_VIEW")
   setting("n", type=int)
   setting_family("tui.keys", names=lambda: ["quit"], help="keys of the TUI")
@@ -2802,6 +2928,7 @@ email is not set (TYPERCONF_TEST_EMAIL, or email in the file)
 proxy = http://***@host:8080 (from proxy in {isolated_conf_file})
 max_read = 200000 (default)
     characters to read
+fetch = false (default)
 view = standard (from TYPERCONF_TEST_VIEW)
 n cannot be used: n in {isolated_conf_file} must be an integer, not "x"
 tui.keys.quit is not set (tui.keys.quit in the file)
@@ -2833,6 +2960,53 @@ def test_config_cmd_own_registry(isolated_conf_file, capsys):
     assert run(["--settings"])[1].endswith("No settings are declared.\n")
 @
 
+A setting below a family is listed once, by the most specific declaration: a 
+setting of its own, or the innermost family.
+A family lists the values below it, not the objects that hold them, and a 
+member that the program names and the file holds only once.
+<<test functions>>=
+def test_config_cmd_lists_settings_under_families(isolated_conf_file, capsys):
+  isolated_conf_file.write_text(json.dumps({"hr": {
+    "manager": "a", "secret": {"pw": "hunter2"},
+    "periods": {"p1": {"start": "x"}}, "project": "5"}}))
+  for run in config_cmd_runners(capsys, out=True):
+    setting_family("hr", names=lambda: ["manager"])
+    setting_family("hr.secret", redact=lambda value: "***")
+    setting("hr.project", type=int)
+    in_file = f"in {isolated_conf_file}"
+    assert run(["--settings"]) == (0, f"""Configuration file: {isolated_conf_file}
+hr.manager = a (from hr.manager {in_file})
+hr.periods.p1.start = x (from hr.periods.p1.start {in_file})
+hr.secret.pw = *** (from hr.secret.pw {in_file})
+hr.project = 5 (from hr.project {in_file})
+""", "")
+@
+
+A redact function that fails, here because the proxy has no password to 
+remove, must not show the value either: the value stays hidden, and the 
+other values are listed as usual, in both listings.
+<<test functions>>=
+def test_config_cmd_redaction_that_fails(isolated_conf_file, capsys):
+  isolated_conf_file.write_text(json.dumps({"net": {
+    "proxy": "http://host:8080", "token": "SECRET", "other": "x"}}))
+  def no_password(url):
+    return re.match(r"(\w+://)[^@]*@(.*)", url).expand(r"\1***@\2")
+  for run in config_cmd_runners(capsys, out=True):
+    setting("net.proxy", redact=no_password)
+    setting("net.token", redact=lambda token: "***")
+    listing = ("net.proxy = (hidden: it cannot be shown)\n"
+               "net.token = ***\n"
+               "net.other = x\n")
+    assert run([]) == (0, listing, "")
+    assert run(["net"]) == (0, listing, "")
+    assert run(["--settings"])[1].splitlines()[1:] == [
+      f"net.proxy = (hidden: it cannot be shown) "
+      f"(from net.proxy in {isolated_conf_file})",
+      f"net.token = *** (from net.token in {isolated_conf_file})"]
+<<test imports>>=
+import re
+@
+
 \subsubsection{Checking the values the user sets}
 
 A value set for a declared setting is converted to its type and checked 
@@ -2857,6 +3031,7 @@ Strict mode applies only to setting: reading is harmless, and removing an
 unknown path is how a user cleans up after a mistyped one.
 <<check [[values]] against the setting declared at [[path]]>>=
 declared = declared_settings().find(path)
+<<refuse to replace declared settings below [[path]] by a value>>
 if declared:
   try:
     values = declared.parse(values, path, conf)
@@ -2864,6 +3039,18 @@ if declared:
     config_error(err)
 elif strict:
   config_error(unknown_setting_message(path, declared_settings()))
+@
+
+A path above declared settings, say [[tui]] above [[tui.keys.<id>]], holds 
+them, so a value there would remove them all.
+That is never what the user means, so we refuse it whether strict or not.
+<<refuse to replace declared settings below [[path]] by a value>>=
+below = [f"{item.name}.<...>" if isinstance(item, SettingFamily)
+         else item.name for item in declared_settings()
+         if path and item.name.startswith(f"{path}.")]
+if below and not declared:
+  config_error(f"{path} holds the settings {', '.join(below)}; "
+               f"set them one by one")
 @
 
 The message of an unknown path offers the closest declared names, since the 
@@ -2938,6 +3125,29 @@ def test_config_cmd_checks_declared_values(isolated_conf_file, monkeypatch,
     monkeypatch.delenv("TYPERCONF_TEST_N")
 @
 
+The check of a family member compares it with the other members in the 
+file, and a path that holds declared settings cannot be replaced by a value, 
+which would remove them, strict or not.
+<<test functions>>=
+def test_config_cmd_family_check_sees_config(isolated_conf_file, capsys):
+  def no_clash(name, value, conf):
+    member = name.split(".")[-1]
+    if any(key != member and bound == value
+           for key, bound in conf.get("tui.keys").items()):
+      raise ValueError(f"{value} is taken")
+  content = '{"tui":{"keys":{"quit":"q"}}}'
+  for run in config_cmd_runners(capsys):
+    setting_family("tui.keys", validate=no_clash)
+    isolated_conf_file.write_text(content)
+    assert run(["tui.keys.keep", "-s", "q"]) == \
+      (1, "config: tui.keys.keep: q is taken\n")
+    assert run(["tui", "-s", "x"]) == \
+      (1, "config: tui holds the settings tui.keys.<...>; "
+          "set them one by one\n")
+    assert isolated_conf_file.read_text() == content
+    assert run(["tui.keys.keep", "-s", "k"]) == (0, "")
+@
+
 In strict mode an unknown path is refused, with the closest names, while 
 declared ones, members of families, reading and removing still work.
 <<test functions>>=
@@ -2989,7 +3199,7 @@ from none, whenever [[conf_path]] is given.
 Typer finds the incomplete text by the annotation [[str]], so the closure is 
 a [[def]] rather than a [[lambda]].
 (See \cref{CompletePath} for [[complete_command_path]].)
-<<argument definitions for [[config_cmd]]>>=
+<<definitions for [[config_cmd]]>>=
 def complete_config_path(incomplete: str):
   return complete_command_path(incomplete, conf_path, declared_settings())
 
@@ -3008,19 +3218,21 @@ We keep the strings rather than parsing: parsing would change what existing
 commands store ([[-s 2024]] would become a number, [[-s true]] a Boolean, 
 [[-s null]] a deletion), and the programs reading those values expect 
 strings.
-A program that wants typed values from the command line knows which type it 
-wants, and should convert when it reads the value.
-<<argument definitions for [[config_cmd]]>>=
+A program that wants typed values declares the setting 
+(\cref{Settings}): the declaration says which type the program wants, so 
+for a declared setting the command converts the value to it 
+(\cref{ConfigSettings}).
+<<definitions for [[config_cmd]]>>=
 value_arg = typer.Option("-s", "--set",
                          help=<<[[config]] value arg doc>>)
 <<[[config]] value arg doc>>=
-"Values to store, as strings. "
+"Values to store, as strings, or as the type of a declared setting. "
 "More than one value makes a list. "
 "Use --unset to remove the entry."
 @
 
 Removing an entry is a flag of its own (\cref{ConfigUnset}).
-<<argument definitions for [[config_cmd]]>>=
+<<definitions for [[config_cmd]]>>=
 unset_opt = typer.Option("-u", "--unset",
                          help=<<[[config]] unset arg doc>>)
 <<[[config]] unset arg doc>>=
@@ -3430,10 +3642,11 @@ def print_config(conf: Config, path: str = "", settings: "Settings" = None):
   Optional `path` is prepended. Values of settings declared in `settings` 
   are shown as their declarations redact them.
   """
-  try:
-    for key in conf.keys():
-      <<recurse deeper into the config tree>>
-  <<print the leaf of config tree and return>>
+  if not isinstance(conf, dict):
+    <<print the leaf of the config tree>>
+    return
+  for key in conf.keys():
+    <<recurse deeper into the config tree>>
 @
 
 The recursive step is quite straight-forward, we just call [[print_config]] 
@@ -3451,14 +3664,16 @@ else:
   print_config(conf[key], key, settings)
 @
 
-Finally, we get the base-case by exception.
-When a node ([[conf]]) doesn't have an attribute [[.keys()]], we know we're at 
-a leaf, so we print it.
+Finally, the base case: a node ([[conf]]) that is not a dictionary is a 
+leaf, so we print it.
 Then the complete path is in [[path]], the value in [[conf]].
-<<print the leaf of config tree and return>>=
-except AttributeError:
-  <<redact [[conf]] if [[path]] is a setting that says how>>
-  print(f"{path} = {conf}")
+Up to version~2 we found the leaves by catching the [[AttributeError]] of 
+[[.keys()]], but that also caught an [[AttributeError]] from anywhere deeper 
+down, and then printed the whole subtree as one value, which bypasses the 
+redaction below.
+<<print the leaf of the config tree>>=
+<<redact [[conf]] if [[path]] is a setting that says how>>
+print(f"{path} = {conf}")
 @
 
 A leaf that is a declared setting is shown as the setting's declaration 
@@ -3468,5 +3683,5 @@ pasted into a bug report.
 <<redact [[conf]] if [[path]] is a setting that says how>>=
 declared = settings.find(path) if settings else None
 if declared and declared.redact:
-  conf = declared.redact(conf)
+  conf = redacted(declared, conf)
 @
