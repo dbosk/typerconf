@@ -229,7 +229,10 @@ of its own: no test can read or write the user's configuration, and no test
 passes only because an earlier one stored something.
 The fixture also restores [[dirs]] and the [[set_conf_file]] override, since
 some tests below change them, and gives each test an empty registry of 
-declared settings (\cref{SettingRegistry}).
+declared settings (\cref{SettingRegistry}) and an empty memory of the 
+warnings given (\cref{SettingClass}), so that no test misses a warning 
+because another gave it.
+([[set]] is [[typerconf]]'s own in the tests, hence [[builtins.set]].)
 <<test functions>>=
 @pytest.fixture(autouse=True)
 def isolated_conf_file(tmp_path, monkeypatch):
@@ -238,6 +241,7 @@ def isolated_conf_file(tmp_path, monkeypatch):
   monkeypatch.setattr(typerconf, "dirs", typerconf.dirs)
   monkeypatch.setattr(typerconf, "_conf_file_override", None)
   monkeypatch.setattr(typerconf, "settings", typerconf.Settings())
+  monkeypatch.setattr(typerconf, "WARNED", builtins.set())
   return conf_file
 @
 
@@ -267,6 +271,7 @@ import keyring.backends.fail
 import keyring.errors
 import keyrings.alt.file
 <<test imports>>=
+import builtins
 import json
 import pytest
 import types
@@ -1858,6 +1863,60 @@ def default_value(self) -> typing.Any:
   if default is None:
     return None
   return self.convert(default, f"the default of {self.name}")
+@
+
+A setting read deep inside a program, in a request or while it builds its 
+options, is better not read at all than read with an exception there: 
+scholar's providers turn every error into an empty result, so a bad value 
+would look like a search that found nothing, and nytid reads its option 
+defaults when its commands are built, so a bad value would break every 
+command.
+Such a reader wants the value, or else the default and a word about why.
+The warning is logged once per message, since the same reader may run many 
+times in one process, and the [[config]] command still reports the error 
+itself, as an error.
+<<[[Setting]] methods>>=
+def get_or_default(self, conf: "Config" = None) -> typing.Any:
+  """
+  Returns the value of the setting, as `.get` does, but where `.get` raises 
+  `SettingError` logs the error as a warning, once per message, and returns 
+  the default (`default_value`), or None if there is none.
+  """
+  try:
+    return self.get(conf)
+  except SettingError as err:
+    default = self.default_value()
+    outcome = "the default applies" if default is not None \
+      else "it is ignored"
+    warn_once(f"{err}; {outcome}")
+    return default
+<<helper functions>>=
+def warn_once(message: str):
+  """
+  Logs `message` as a warning, unless it was logged before in this process.
+  """
+  if message not in WARNED:
+    WARNED.add(message)
+    logging.getLogger(__name__).warning(message)
+<<module state>>=
+WARNED = set()
+@
+<<test functions>>=
+def test_setting_get_or_default(isolated_conf_file, caplog):
+  registry = Settings()
+  n = registry.setting("n", type=int, default=7)
+  m = registry.setting("m", type=int)
+  isolated_conf_file.write_text(json.dumps({"n": "x", "m": "y"}))
+  with caplog.at_level(logging.WARNING):
+    assert n.get_or_default() == 7
+    assert n.get_or_default() == 7
+    assert m.get_or_default() is None
+  assert caplog.messages == [
+    f'n in {isolated_conf_file} must be an integer, not "x"; '
+    f'the default applies',
+    f'm in {isolated_conf_file} must be an integer, not "y"; it is ignored']
+  isolated_conf_file.write_text(json.dumps({"n": 5}))
+  assert n.get_or_default() == 5
 @
 
 A command-line option wins over all three sources.
