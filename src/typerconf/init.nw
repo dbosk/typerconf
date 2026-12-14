@@ -6,6 +6,7 @@ The base structure is standard.
 
 import platformdirs
 import argparse
+import builtins
 import contextlib
 import difflib
 import filelock
@@ -1904,7 +1905,7 @@ def warn_once(message: str):
     WARNED.add(message)
     logging.getLogger(__name__).warning(message)
 <<module state>>=
-WARNED = set()
+WARNED = builtins.set()
 @
 <<test functions>>=
 def test_setting_get_or_default(isolated_conf_file, caplog):
@@ -2687,6 +2688,8 @@ class Settings:
   def __init__(self):
     self.__declared = {}
     self.__pending = []
+    self.__announced = {}
+    self.__unnamed = False
     self.__renames = []
 
   def setting(self, name: str, **kwargs) -> Setting:
@@ -2735,16 +2738,19 @@ Finding a setting by name is what the [[config]] command needs.
 A name may be a member of a family instead, and of several, if one prefix 
 is in another; then the longest prefix is the most specific family.
 <<[[Settings]] methods>>=
-def find(self, name: str) -> typing.Optional[Setting]:
+def find(self, name: str, *, importing: bool = True) -> typing.Optional[
+    Setting]:
   """
   Returns the declared setting `name`, or the member `name` of a declared 
-  family, or None if neither is declared.
+  family, or None if neither is declared. Imports the modules named with 
+  `declared_in` that may declare it, unless `importing` is False.
   """
-  self.import_pending()
+  if importing:
+    self.import_owners(name)
   declared = self.__declared.get(name)
   if isinstance(declared, Setting):
     return declared
-  families = [family for family in self
+  families = [family for family in self.__declared.values()
               if isinstance(family, SettingFamily) and family.covers(name)]
   if not families:
     return None
@@ -2794,28 +2800,46 @@ the module named, its package or a module that it imports from the program:
 that is a mistake in the program, a misspelt name say, and the error is 
 raised.
 <<[[Settings]] methods>>=
-def declared_in(self, *modules: str):
+def declared_in(self, *modules: str, names: typing.List[str] = None):
   """
   Names modules that declare settings in this registry, to import when the 
   registry is first listed or searched. A module whose own dependency is 
   missing is left out, which is logged.
+
+  `names`, for one module, are the names of the settings it declares, a 
+  family's prefix ending in a dot; the registry then imports the module 
+  only when one of them is searched for, or all settings are listed.
   """
-  self.__pending += modules
+  if names is not None:
+    if len(modules) != 1 or isinstance(names, str):
+      raise ValueError("names are those of one module, given as a list")
+    names = list(names)
+    self.__announced[modules[0]] = names
+  else:
+    self.__unnamed = True
+  self.__pending += [(module, names) for module in modules]
 
 def import_pending(self):
   """
   Imports the modules named with `declared_in` that are not imported yet.
   """
   while self.__pending:
-    module = self.__pending.pop(0)
-    try:
-      importlib.import_module(module)
-    except ModuleNotFoundError as err:
-      if err.name is None or \
-          err.name.split(".")[0] == module.split(".")[0]:
-        raise
-      logging.getLogger(__name__).info(
-        "the settings of %s are left out: %s", module, err)
+    self.__import(*self.__pending.pop(0))
+
+def __import(self, module: str, names: typing.Optional[typing.List[str]]):
+  before = builtins.set(self.__declared)
+  try:
+    importlib.import_module(module)
+  except ModuleNotFoundError as err:
+    if err.name is None or \
+        err.name.split(".")[0] == module.split(".")[0]:
+      raise
+    logging.getLogger(__name__).info(
+      "the settings of %s are left out: %s", module, err)
+    self.__announced.pop(module, None)
+    return
+  if names is not None:
+    <<check the names that [[module]] announced against its declarations>>
 @
 
 A program may keep credentials out of its config file, as scholar keeps its 
@@ -2860,7 +2884,7 @@ def protects(self, path: str) -> bool:
   """
   match = getattr(self, "credential_match", None)
   if not match or self.find(path) is not None or \
-      any(item.name == path for item in self):
+      self.find_family(path) is not None:
     return False
   return match(path)
 
@@ -2955,12 +2979,13 @@ def setting_family(prefix: str, **kwargs) -> SettingFamily:
   """
   return settings.setting_family(prefix, **kwargs)
 
-def declared_in(*modules: str):
+def declared_in(*modules: str, names: typing.List[str] = None):
   """
   Names modules that declare settings in the default registry `settings`, 
-  to import when it is first listed or searched.
+  to import when it is first listed or searched; `names` are those of the 
+  settings that one module declares (see `Settings.declared_in`).
   """
-  settings.declared_in(*modules)
+  settings.declared_in(*modules, names=names)
 
 def protect_credentials(**kwargs):
   """
@@ -3040,6 +3065,192 @@ def test_settings_declared_in(tmp_path, monkeypatch, caplog):
 import logging
 import sys
 @
+
+A program that declares each setting in the module that uses it names all 
+those modules, and some are slow to import: scholar's module of language 
+models imports a package that takes most of a second, and its TUI imports 
+Textual.
+Importing them all whenever the registry is searched would put that second 
+on every TAB that completes a path.
+So a program can also name the settings that a module declares, as 
+[[declared_in("scholar.llmtools", names=["max_read"])]], with a name that 
+ends in a dot for a family, [[tui.keys.]].
+Then the registry knows the names without importing the modules: 
+completion offers them, the strict command's refusal names them, and 
+searching for one imports only the module that declares it.
+A listing of every setting still imports them all, since it shows what 
+each means, and the user asked for all.
+
+The names must agree with what the module declares, or the registry would 
+take a declared setting for an unknown one until its module happened to be 
+imported.
+So importing a module checks them, and a program's tests, which import its 
+modules, find a list that has drifted from the declarations.
+<<test functions>>=
+def test_settings_declared_in_names(tmp_path, monkeypatch, capsys,
+                                    isolated_conf_file):
+  (tmp_path / "typerconf_test_heavy.py").write_text(
+    "import typerconf\n"
+    "typerconf.setting('max_read', type=int, help='characters to read')\n")
+  (tmp_path / "typerconf_test_keys.py").write_text(
+    "import typerconf\n"
+    "typerconf.setting_family('tui.keys', names=lambda: ['quit'],\n"
+    "                         help='keys of the TUI')\n")
+  (tmp_path / "typerconf_test_drift.py").write_text(
+    "import typerconf\ntyperconf.setting('drifted')\n")
+  (tmp_path / "typerconf_test_extra.py").write_text(
+    "import typerconf\ntyperconf.setting('extra_one')\n"
+    "typerconf.setting('extra_two')\n")
+  monkeypatch.syspath_prepend(str(tmp_path))
+  modules = ["typerconf_test_heavy", "typerconf_test_keys",
+             "typerconf_test_drift", "typerconf_test_extra"]
+  registry = typerconf.settings
+  try:
+    declared_in("typerconf_test_heavy", names=["max_read"])
+    declared_in("typerconf_test_keys", names=["tui.keys."])
+    setting("email", help="contact address")
+    assert registry.names() == ["email", "max_read", "tui.keys."]
+    assert complete_command_path("", settings=registry) == \
+      [("email", "contact address"), "max_read", "tui.keys."]
+    assert unknown_setting_message("max_rea", registry) == \
+      ("no setting max_rea (did you mean max_read?); "
+       "the settings are email, max_read, tui.keys.<...>")
+    run = config_cmd_runners(capsys, strict=True)[0]
+    assert run(["tui", "-s", "x"]) == (2, "config: tui holds the settings "
+                                          "tui.keys.<...>; set them one by one\n")
+    assert not any(module in sys.modules for module in modules)
+
+    assert run(["max_read", "-s", "x"]) == \
+      (2, 'config: max_read must be an integer, not "x"\n')
+    assert "typerconf_test_heavy" in sys.modules
+    assert "typerconf_test_keys" not in sys.modules
+    assert complete_command_path("m", settings=registry) == \
+      [("max_read", "characters to read")]
+    assert registry.find("tui.keys.keep").family.name == "tui.keys"
+    assert "typerconf_test_keys" in sys.modules
+    assert complete_command_path("tui.keys.", settings=registry) == \
+      [("tui.keys.quit", "keys of the TUI")]
+    assert [item.name for item in registry] == ["email", "max_read",
+                                                "tui.keys"]
+
+    declared_in("typerconf_test_drift", names=["drift"])
+    with pytest.raises(RuntimeError) as error:
+      registry.find("drift")
+    assert str(error.value) == ("typerconf_test_drift does not declare "
+                                "drift, which declared_in names for it")
+    declared_in("typerconf_test_extra", names=["extra_one"])
+    with pytest.raises(RuntimeError) as error:
+      registry.find("extra_one")
+    assert str(error.value) == ("importing typerconf_test_extra declares "
+                                "extra_two, which declared_in does not name")
+    for modules_named, names in [(["typerconf_test_a", "typerconf_test_b"],
+                                  ["x"]),
+                                 (["typerconf_test_a"], "max_read")]:
+      with pytest.raises(ValueError):
+        declared_in(*modules_named, names=names)
+  finally:
+    for module in modules:
+      sys.modules.pop(module, None)
+@
+
+The names are those of the declarations, in the form the program gives 
+them: a setting's name, a family's prefix with a dot.
+The registry lists the names it has declarations for, then those that the 
+modules still to import announce.
+A module named without names may declare anything, so it is imported 
+first, as before.
+A module whose names are listed may still fail to import, for want of an 
+optional package; then its names go with it.
+<<[[Settings]] methods>>=
+def names(self) -> typing.List[str]:
+  """
+  Returns the names of the settings declared, and announced with 
+  `declared_in`, a family's as its prefix with a dot, e.g. `tui.keys.`, 
+  without importing the modules whose names are announced.
+  """
+  self.import_owners(None)
+  names = [f"{item.name}." if isinstance(item, SettingFamily) else item.name
+           for item in self.__declared.values()]
+  for module, announced in self.__pending:
+    names += [name for name in announced if name not in names]
+  return names
+@
+
+A search for a name imports the modules that may declare it: those named 
+without names, and those that announce the name itself, or a family that 
+it is a member of or the prefix of.
+Importing one may name further modules, so we look again until no module 
+still to import may declare it.
+Searching for no name imports just the modules named without names.
+<<[[Settings]] methods>>=
+def import_owners(self, name: typing.Optional[str]):
+  """
+  Imports the modules named with `declared_in` that may declare `name`: 
+  those that announce it, and those named without names.
+  """
+  while True:
+    owners = [entry for entry in self.__pending
+              if entry[1] is None or
+              name is not None and any(announces(announced, name)
+                                       for announced in entry[1])]
+    if not owners:
+      return
+    self.__pending.remove(owners[0])
+    self.__import(*owners[0])
+
+def find_family(self, prefix: str, *, importing: bool = True) -> \
+    typing.Optional[SettingFamily]:
+  """
+  Returns the family declared at `prefix`, or None. Imports the modules 
+  that may declare it, unless `importing` is False.
+  """
+  if importing:
+    self.import_owners(prefix)
+  declared = self.__declared.get(prefix)
+  return declared if isinstance(declared, SettingFamily) else None
+<<helper functions>>=
+def announces(announced: str, name: str) -> bool:
+  """
+  Returns True if the name `announced` with `declared_in`, a family's ending 
+  in a dot, is `name` or a family that has `name` as member or prefix.
+  """
+  if announced.endswith("."):
+    return name == announced[:-1] or name.startswith(announced)
+  return name == announced
+@
+
+Once a module is imported, we check its names both ways.
+A name it announced must be declared, as a setting or as a family as its 
+form says.
+A declaration that the import made must be announced, by this module or by 
+another one, since one module may import another that declares settings of 
+its own.
+That second check is possible only when every module named announces its 
+names: a module named without them may declare anything, and an import 
+may bring it in.
+The error is a [[RuntimeError]], as it is a mistake in the program, not in 
+the user's config.
+(In the module, [[set]] is [[typerconf]]'s own, which sets a value, so the 
+built-in one is [[builtins.set]].)
+<<check the names that [[module]] announced against its declarations>>=
+for name in names:
+  family = name.endswith(".")
+  declared = self.__declared.get(name[:-1] if family else name)
+  if not isinstance(declared, SettingFamily if family else Setting):
+    raise RuntimeError(f"{module} does not declare {name}, "
+                       f"which declared_in names for it")
+if not self.__unnamed:
+  announced = {name for names in self.__announced.values()
+               for name in names}
+  for name in sorted(builtins.set(self.__declared) - before):
+    shown = f"{name}." if isinstance(self.__declared[name], SettingFamily) \
+      else name
+    if shown not in announced:
+      raise RuntimeError(f"importing {module} declares {shown}, "
+                         f"which declared_in does not name")
+@
+
+The module-level [[declared_in]] passes the names on.
 
 
 \subsection{Command-line options that fall back to a setting}%
@@ -4218,7 +4429,6 @@ current = declared_settings().current_name(path)
 if current:
   config_usage_error(f"{path} is now {current}; set that instead")
 <<follow the renames of [[path]] to its current name>>=
-self.import_pending()
 current = path
 seen = {path}
 moved = True
@@ -4916,10 +5126,9 @@ def declares_at(registry: "Settings", path: str) -> bool:
   Returns True if `registry` declares a setting at or under `path`, or a 
   family that `path` is a member of.
   """
-  return any(is_at_or_under(item.name, path) or
-             isinstance(item, SettingFamily) and
-             is_at_or_under(path, item.name)
-             for item in registry)
+  return any(is_at_or_under(name.rstrip("."), path) or
+             name.endswith(".") and is_at_or_under(path, name[:-1])
+             for name in registry.names())
 @
 
 The listing changes nothing, so a change with it is a mistake, and so is a 
@@ -5153,10 +5362,9 @@ them, and so does the prefix of a family, [[tui.keys]], so a value there
 would remove them all.
 That is never what the user means, so we refuse it whether strict or not.
 <<refuse to replace declared settings below [[path]] by a value>>=
-below = [f"{item.name}.<...>" if isinstance(item, SettingFamily)
-         else item.name for item in declared_settings()
-         if path and (item.name.startswith(f"{path}.") or
-                      isinstance(item, SettingFamily) and item.name == path)]
+below = [f"{name}<...>" if name.endswith(".") else name
+         for name in declared_settings().names()
+         if path and name.startswith(f"{path}.")]
 if below and not declared:
   config_usage_error(f"{path} holds the settings {', '.join(below)}; "
                f"set them one by one")
@@ -5184,9 +5392,10 @@ def unknown_setting_message(path: str, registry: "Settings") -> str:
   Returns the message that refuses `path`, which `registry` does not 
   declare: the closest declared names and all of them.
   """
-  names = [item.name for item in registry]
-  shown = [f"{item.name}.<...>" if isinstance(item, SettingFamily)
-           else item.name for item in registry]
+  declared = registry.names()
+  names = [name.rstrip(".") for name in declared]
+  shown = [f"{name}<...>" if name.endswith(".") else name
+           for name in declared]
   message = f"no setting {path}"
   close = difflib.get_close_matches(path, names)
   if close:
@@ -5921,13 +6130,12 @@ Asking for the members only then matters, since the program's functions
 that know them may be expensive, as scholar's imports its TUI, and the 
 shell completes on every TAB.
 <<add the declared names that start with [[initial_path]] to [[paths]]>>=
-for item in settings or []:
-  if isinstance(item, SettingFamily):
-    names = [f"{item.name}."]
-    if initial_path.startswith(f"{item.name}."):
-      names = [f"{item.name}.{member}" for member in item.known_members()]
-  else:
-    names = [item.name]
+for declared in settings.names() if settings else []:
+  names = [declared]
+  if declared.endswith(".") and initial_path.startswith(declared):
+    family = settings.find_family(declared[:-1])
+    names = [f"{declared}{member}"
+             for member in (family.known_members() if family else [])]
   paths += [name for name in names
             if name.startswith(initial_path) and name not in paths]
 @
@@ -5949,10 +6157,9 @@ def completion_with_help(path: str, settings: "Settings" = None):
   if not settings:
     return path
   if path.endswith("."):
-    declared = next((item for item in settings
-                     if item.name == path[:-1]), None)
+    declared = settings.find_family(path[:-1], importing=False)
   else:
-    declared = settings.find(path)
+    declared = settings.find(path, importing=False)
   if declared and declared.help:
     return path, declared.help
   return path
