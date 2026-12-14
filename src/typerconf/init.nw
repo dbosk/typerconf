@@ -21,6 +21,7 @@ from typing import Annotated
 
 <<set up platformdirs dirs>>
 <<module state>>
+<<constants>>
 
 <<classes>>
 <<helper functions>>
@@ -211,7 +212,8 @@ Our own tests use the environment variable to give every test a fresh file
 of its own: no test can read or write the user's configuration, and no test
 passes only because an earlier one stored something.
 The fixture also restores [[dirs]] and the [[set_conf_file]] override, since
-some tests below change them.
+some tests below change them, and gives each test an empty registry of 
+declared settings (\cref{SettingRegistry}).
 <<test functions>>=
 @pytest.fixture(autouse=True)
 def isolated_conf_file(tmp_path, monkeypatch):
@@ -219,6 +221,7 @@ def isolated_conf_file(tmp_path, monkeypatch):
   monkeypatch.setenv(CONF_FILE_ENV, str(conf_file))
   monkeypatch.setattr(typerconf, "dirs", typerconf.dirs)
   monkeypatch.setattr(typerconf, "_conf_file_override", None)
+  monkeypatch.setattr(typerconf, "settings", typerconf.Settings())
   return conf_file
 <<test imports>>=
 import json
@@ -1359,7 +1362,651 @@ The module-level [[set]] is a read-modify-write of the file too, so it uses
 the write back of [[.set]] to get the lock (\cref{writeback}).
 
 
-\section{The [[config]] command}
+\section{Declared settings}\label{Settings}
+
+The [[config]] command (\cref{ConfigCmd}) shows what the file holds, but not 
+what the program reads.
+A user cannot see from it which settings exist, what they mean, what their 
+defaults are, or what overrides them.
+A program that wants to tell its users had to keep that knowledge itself, 
+and in practice it ends up in several places far from the code that reads 
+the value.
+scholar, for one, had a table of names and environment variables, a 
+separate table of defaults, a check of the names that may be set, and the 
+help text of each setting written three times: in the table, in the help of 
+the command-line option that overrides it, and in the docstring of its 
+[[config]] command.
+
+Instead, a program declares each setting once, next to the code that reads 
+it, the way it declares its command-line options:
+\begin{minted}{python}
+MAX_READ = typerconf.setting(
+  "max_read", env="SCHOLAR_MAX_READ", type=int,
+  default=lambda: llmtools.MAX_READ,
+  help="characters of a paper a model may read in a turn")
+
+max_read = MAX_READ.get()
+\end{minted}
+From that one declaration we derive everything else: the value, in a fixed 
+order of sources; where the value came from; a listing of all settings with 
+their values and meanings; a check of the values the user sets; and the 
+arguments of a command-line option that falls back to the setting.
+
+This section covers the declaration and the reading: a setting 
+([[Setting]], \cref{SettingClass}), its types (\cref{SettingTypes}), 
+families of settings under a common prefix (\cref{SettingFamily}) and the 
+registry that collects the declarations (\cref{SettingRegistry}).
+
+\subsection{A setting and where its value comes from}\label{SettingClass}
+
+A setting is a path in the config, like any other value, plus what the 
+program knows about it.
+The value comes from the first of these sources that has one:
+\begin{enumerate}
+\item the environment variable [[env]], if the setting has one;
+\item the config file;
+\item the default.
+\end{enumerate}
+The environment variable comes first because it is the one a user sets for 
+a single run or a single shell, to override what is stored.
+A command-line option comes before all three, but only the program knows 
+its options; we return to that in [[resolve]] below.
+
+We keep the source with the value, because a user who wonders why a 
+setting has a value needs to know where to change it.
+A source has a kind, which a program can test, and a description for the 
+user: the name of the variable, or the path and the file.
+<<classes>>=
+class Source(typing.NamedTuple):
+  """
+  Where the value of a setting came from.
+
+  `kind` is "env", "file", "default" or "unset"; `where` describes it for a 
+  user, e.g. `SCHOLAR_EMAIL` or `email in ~/.config/scholar/config.json`.
+  """
+  kind: str
+  where: str
+
+  def __str__(self):
+    return self.where
+@
+
+A value that the setting cannot use, say [[five]] for a number, is an 
+error.
+We raise rather than fall back to the default: silently ignoring a value the 
+user set is how a mistake in a config file goes unnoticed.
+A program that prefers to warn and go on can catch the error.
+The error is a [[ValueError]], since that is what it is, and its message 
+names the setting and the source, so that the user knows what to fix.
+<<classes>>=
+class SettingError(ValueError):
+  """
+  A setting has a value that cannot be used. The message names the setting 
+  and where the value came from.
+  """
+@
+
+The class holds the declaration.
+All arguments but the name are keywords, since a declaration with several 
+positional values would be hard to read.
+<<classes>>=
+class Setting:
+  """
+  A setting that a program reads: a path in the config, the environment 
+  variable that overrides the file, its type, default and meaning.
+  """
+
+  def __init__(self, name: str, *,
+               env: str = None,
+               type=str,
+               default: typing.Any = None,
+               validate: typing.Callable = None,
+               redact: typing.Callable = None,
+               help: str = "",
+               family: "SettingFamily" = None):
+    """
+    Declares the setting `name`, a dot-separated path in the config.
+
+    <<[[Setting]] arguments doc>>
+    """
+    check_setting_type(type)
+    self.name = name
+    self.env = env
+    self.type = type
+    self.default = default
+    self.validate = validate
+    self.redact = redact
+    self.help = help
+    self.family = family
+
+  <<[[Setting]] methods>>
+<<[[Setting]] arguments doc>>=
+- `env`, the environment variable whose value wins over the file;
+- `type`, the type of the value: `str`, `int`, `float` or `bool`;
+- `default`, the value when neither `env` nor the file has one, or a 
+  function without arguments that returns it, called only when needed;
+- `validate`, a function that raises `ValueError` for a value of the right 
+  type that the setting does not accept;
+- `redact`, a function that returns the text to show for a value, e.g. a 
+  proxy URL without its password;
+- `help`, what the setting means, in a line.
+- `family`, the family the setting belongs to (see `setting_family`).
+@
+
+The default may be a function because some defaults are computed, from the 
+version of the program for instance, and some are expensive to compute.
+Calling the function only when the setting has no other value keeps the 
+cost out of every run that has one.
+This also lets a light module declare settings whose defaults live in heavy 
+ones, which it then imports only inside the function.
+
+Reading walks through the sources in order.
+<<[[Setting]] methods>>=
+def get_with_source(self, conf: "Config" = None) -> typing.Tuple[
+    typing.Any, Source]:
+  """
+  Returns the value of the setting and where it came from, as a pair.
+  The value is `None` and the source of kind "unset" if no source has one.
+
+  `conf` is the config to read; by default, the default config file at the 
+  time of the call. Raises `SettingError` for a value that cannot be used.
+  """
+  <<return the value of [[self.env]] if it is set>>
+  <<return the value in [[conf]] if it has one>>
+  <<return the default if there is one>>
+  return None, Source("unset", "unset")
+
+def get(self, conf: "Config" = None) -> typing.Any:
+  """
+  Returns the value of the setting: from the environment variable, else 
+  from `conf` (by default the default config file), else the default. 
+  Returns `None` if there is none.
+  """
+  return self.get_with_source(conf)[0]
+@
+
+An empty environment variable counts as not set.
+That is the convention of most programs, and it lets a user override a 
+variable set elsewhere with [[SCHOLAR_EMAIL= scholar ...]].
+<<return the value of [[self.env]] if it is set>>=
+if self.env and os.environ.get(self.env, ""):
+  source = Source("env", self.env)
+  return self.parse(os.environ[self.env], source.where, conf), source
+@
+
+Without a [[conf]] we read the default file now, at the time of the call 
+(\cref{DefaultConfFile}), and we resolve its name first so that the source 
+names the file we actually read.
+A [[conf]] given by the program names its file if it has one, that is, if 
+it writes back to it (\cref{writeback}).
+A [[null]] in the file counts as not set, as [[None]] does in the program.
+<<return the value in [[conf]] if it has one>>=
+if conf is None:
+  conf_file = default_conf_file()
+  conf = Config()
+  conf.read_config(conf_file)
+else:
+  conf_file = conf.conf_file or "the config"
+try:
+  value = conf.get(self.name)
+except KeyError:
+  value = None
+if value is not None:
+  source = Source("file", f"{self.name} in {conf_file}")
+  return self.parse(value, source.where, conf), source
+@
+
+The default is the program's own value, so we take it as it is.
+A function that returns [[None]] means that there is no default after all, 
+for instance a proxy that depends on the network.
+<<return the default if there is one>>=
+default = self.default() if callable(self.default) else self.default
+if default is not None:
+  return default, Source("default", "default")
+@
+
+A command-line option wins over all three sources.
+Its value is [[None]] when the user did not give it, so the program asks 
+the setting for the rest of the order.
+<<[[Setting]] methods>>=
+def resolve(self, value: typing.Any, conf: "Config" = None) -> typing.Any:
+  """
+  Returns `value` if it is not None, e.g. the value of a command-line 
+  option; otherwise the value of the setting, as `.get` returns it.
+  """
+  if value is not None:
+    return value
+  return self.get(conf)
+@
+
+Parsing turns a value from a source into one of the setting's type, then 
+checks it.
+The two steps fail with different messages: a value of the wrong type says 
+what type was wanted, while [[validate]] says what is wrong with the value, 
+so we keep its message and only say where the value came from.
+We check family members with the family's function, which needs more than 
+the value (\cref{SettingFamily}).
+<<[[Setting]] methods>>=
+def parse(self, value: typing.Any, where: str = None,
+          conf: "Config" = None) -> typing.Any:
+  """
+  Returns `value` converted to the type of the setting and checked by its 
+  validation. Raises `SettingError` whose message starts with `where` (by 
+  default the name of the setting).
+  """
+  where = where or self.name
+  try:
+    value = convert_setting_value(value, self.type)
+  except ValueError as err:
+    raise SettingError(f"{where} {err}") from None
+  try:
+    self.check(value, conf)
+  except ValueError as err:
+    raise SettingError(f"{where}: {err}") from None
+  return value
+
+def check(self, value: typing.Any, conf: "Config" = None):
+  """
+  Raises `ValueError` if the setting does not accept `value`, which is 
+  already of the setting's type.
+  """
+  if self.family:
+    if self.family.validate:
+      self.family.validate(self.name, value, conf)
+  elif self.validate:
+    self.validate(value)
+@
+
+To expose the file a config writes back to, [[Config]] gets a read-only 
+property.
+It is [[None]] without write back.
+<<Config methods for reading from and writing to file>>=
+@property
+def conf_file(self):
+  """
+  The file that changes are written back to, or None if write back is off.
+  """
+  return self.__conf_file
+@
+
+Let's verify the order of the sources, from the default up to the 
+environment variable, and that an empty variable does not count.
+A test of our own reads the isolated file of the fixture 
+(\cref{DefaultConfFile}) and uses a variable name of its own.
+<<test functions>>=
+def test_setting_sources(isolated_conf_file, monkeypatch):
+  monkeypatch.delenv("TYPERCONF_TEST_N", raising=False)
+  n = Settings().setting("a.n", env="TYPERCONF_TEST_N", type=int, default=7)
+  assert n.get_with_source() == (7, Source("default", "default"))
+
+  isolated_conf_file.write_text(json.dumps({"a": {"n": "5"}}))
+  assert n.get_with_source() == \
+    (5, Source("file", f"a.n in {isolated_conf_file}"))
+
+  monkeypatch.setenv("TYPERCONF_TEST_N", "3")
+  assert n.get_with_source() == (3, Source("env", "TYPERCONF_TEST_N"))
+  monkeypatch.setenv("TYPERCONF_TEST_N", "")
+  assert n.get() == 5
+
+  assert n.resolve(1) == 1
+  assert n.resolve(None) == 5
+  assert Settings().setting("a.m").get_with_source() == \
+    (None, Source("unset", "unset"))
+@
+
+A program can also read a config of its own, such as nytid's course 
+configs, and the source then names its file, if it has one.
+<<test functions>>=
+def test_setting_in_own_config(tmp_path):
+  n = Settings().setting("a.n", type=int)
+  own_file = tmp_path / "course.json"
+  own_file.write_text(json.dumps({"a": {"n": 2}}))
+  assert n.get_with_source(Config(conf_file=str(own_file))) == \
+    (2, Source("file", f"a.n in {own_file}"))
+  assert n.get_with_source(Config({"a": {"n": 3}})) == \
+    (3, Source("file", "a.n in the config"))
+  assert n.get(Config({"a": {"n": None}})) is None
+@
+
+The default function is called only when no other source has a value.
+<<test functions>>=
+def test_setting_default_is_lazy(isolated_conf_file):
+  calls = []
+  def default():
+    calls.append("called")
+    return "computed"
+  x = Settings().setting("x", default=default)
+  assert calls == []
+
+  isolated_conf_file.write_text(json.dumps({"x": "stored"}))
+  assert x.get() == "stored"
+  assert calls == []
+
+  isolated_conf_file.write_text("{}")
+  assert x.get() == "computed"
+  assert calls == ["called"]
+@
+
+A value that [[validate]] refuses gives an error naming its source.
+<<test functions>>=
+def test_setting_validate(monkeypatch):
+  def positive(value):
+    if value <= 0:
+      raise ValueError("must be above 0")
+  n = Settings().setting("n", env="TYPERCONF_TEST_N", type=int,
+                         validate=positive)
+  monkeypatch.delenv("TYPERCONF_TEST_N", raising=False)
+  assert n.get(Config({"n": 2})) == 2
+  with pytest.raises(SettingError) as error:
+    n.get(Config({"n": 0}))
+  assert str(error.value) == "n in the config: must be above 0"
+
+  monkeypatch.setenv("TYPERCONF_TEST_N", "-1")
+  with pytest.raises(SettingError) as error:
+    n.get(Config({"n": 2}))
+  assert str(error.value) == "TYPERCONF_TEST_N: must be above 0"
+@
+
+\subsection{Types}\label{SettingTypes}
+
+A setting has one of the four types that JSON stores without ambiguity, 
+apart from lists and objects: strings, integers, floats and Booleans.
+The type says what the program gets, whatever the source holds: an 
+environment variable is always text, and the file holds text that the 
+[[config]] command stored (\cref{ConfigCmd}) or a JSON value that someone 
+wrote by hand.
+Lists and objects have no single text form that users would agree on, so a 
+program that needs one declares a string and parses it with its own 
+function.
+<<constants>>=
+SETTING_TYPES = {str: "a string", int: "an integer",
+                 float: "a number", bool: "true or false"}
+<<helper functions>>=
+def check_setting_type(type_):
+  """
+  Raises `TypeError` unless `type_` is one of the types a setting can have.
+  """
+  if type_ not in SETTING_TYPES:
+    raise TypeError(f"a setting's type must be one of "
+                    f"{', '.join(t.__name__ for t in SETTING_TYPES)}, "
+                    f"not {type_!r}")
+@
+
+The conversion accepts text and the JSON values that mean the same.
+A JSON float with no fraction counts as an integer, since [[3e5]] in a file 
+is written as a float but meant as the number.
+Python counts [[True]] as an integer, which no user means, so we exclude 
+Booleans from the numbers.
+For Booleans, Python's own [[bool]] would not do, since [[bool("off")]] is 
+[[True]]: we accept the words that people use for both values, in any case.
+<<constants>>=
+BOOLEAN_WORDS = {"true": True, "on": True, "yes": True, "1": True,
+                 "false": False, "off": False, "no": False, "0": False}
+<<helper functions>>=
+def convert_setting_value(value: typing.Any, type_) -> typing.Any:
+  """
+  Returns `value`, text or a JSON value, as a value of `type_`, one of the 
+  types a setting can have. Raises `ValueError` saying what was wanted.
+  """
+  number = isinstance(value, (int, float)) and not isinstance(value, bool)
+  if type_ is bool:
+    if isinstance(value, bool):
+      return value
+    if isinstance(value, str) and value.strip().lower() in BOOLEAN_WORDS:
+      return BOOLEAN_WORDS[value.strip().lower()]
+  elif type_ is int:
+    if isinstance(value, str):
+      with contextlib.suppress(ValueError):
+        return int(value)
+    elif number and float(value).is_integer():
+      return int(value)
+  elif type_ is float:
+    if isinstance(value, str):
+      with contextlib.suppress(ValueError):
+        return float(value)
+    elif number:
+      return float(value)
+  elif isinstance(value, str):
+    return value
+  raise ValueError(f"must be {SETTING_TYPES[type_]}, "
+                   f"not {json.dumps(value)}")
+@
+
+Let's verify the conversions that should work, from text and from JSON 
+values, and those that should not.
+<<test functions>>=
+@pytest.mark.parametrize("type_, stored, expected", [
+  (str, "x", "x"), (int, "5", 5), (int, 5, 5), (int, 3e5, 300000),
+  (float, "2.5", 2.5), (float, 2, 2.0), (bool, "off", False),
+  (bool, "Yes", True), (bool, True, True), (bool, "0", False),
+])
+def test_setting_types(type_, stored, expected):
+  value = Settings().setting("v", type=type_).get(Config({"v": stored}))
+  assert value == expected
+  assert type(value) is type_
+
+@pytest.mark.parametrize("type_, stored, wanted", [
+  (int, "5x", 'an integer, not "5x"'), (int, True, "an integer, not true"),
+  (int, 2.5, "an integer, not 2.5"), (float, "x", 'a number, not "x"'),
+  (bool, "maybe", 'true or false, not "maybe"'), (str, 5, "a string, not 5"),
+  (str, ["a"], 'a string, not ["a"]'),
+])
+def test_setting_type_errors(type_, stored, wanted):
+  v = Settings().setting("v", type=type_)
+  with pytest.raises(SettingError) as error:
+    v.get(Config({"v": stored}))
+  assert str(error.value) == f"v in the config must be {wanted}"
+
+def test_setting_type_must_be_known():
+  with pytest.raises(TypeError):
+    Settings().setting("v", type=list)
+@
+
+\subsection{Families of settings}\label{SettingFamily}
+
+Some settings are known only by their prefix: the keys of scholar's text 
+interface are [[tui.keys.<id>]], one for each binding, and the bindings are 
+known only to the module that defines them; nytid's workers are 
+[[todo.worker.<name>.command]], for any name the user chooses.
+A family covers every path below its prefix, at any depth.
+Its members share a type, a meaning and a check, and the family can list 
+the members it knows of, through a function of the program, since the 
+program may know them only when it runs.
+
+The check of a member gets the member's name and the config besides the 
+value, because the rules of a family are often about the members together: 
+two keys of a text interface must not clash, so the check of one has to see 
+the others.
+<<classes>>=
+class SettingFamily:
+  """
+  The settings below a common prefix, e.g. `tui.keys.<id>`, at any depth.
+  """
+
+  def __init__(self, prefix: str, *,
+               type=str,
+               validate: typing.Callable = None,
+               names: typing.Callable = None,
+               redact: typing.Callable = None,
+               help: str = ""):
+    """
+    Declares the family of settings below `prefix`.
+
+    - `type`, `redact` and `help` are those of every member (see `Setting`);
+    - `validate(name, value, conf)` raises `ValueError` for a value that the 
+      member `name` does not accept, given the config `conf` (which may be 
+      None) to compare it with the other members;
+    - `names()` returns the members the program knows of, as the parts of 
+      their names after the prefix.
+    """
+    check_setting_type(type)
+    self.name = prefix
+    self.type = type
+    self.validate = validate
+    self.names = names
+    self.redact = redact
+    self.help = help
+
+  def covers(self, name: str) -> bool:
+    """Returns True if `name` is a member of the family."""
+    return name.startswith(f"{self.name}.") and len(name) > len(self.name) + 1
+
+  def __getitem__(self, member: str) -> Setting:
+    """
+    Returns the setting `member` of the family, given as the part of its name 
+    after the prefix, e.g. `keep` for `tui.keys.keep`.
+    """
+    return Setting(f"{self.name}.{member}", type=self.type,
+                   redact=self.redact, help=self.help, family=self)
+@
+
+Let's verify a family one and three levels below its prefix, and that its 
+check sees the member's name and the config.
+<<test functions>>=
+def test_setting_family():
+  checked = []
+  def no_clash(name, value, conf):
+    checked.append((name, value, conf))
+  declared = Settings()
+  keys = declared.setting_family("tui.keys", validate=no_clash)
+  conf = Config({"tui": {"keys": {"keep": "s"}},
+                 "todo": {"worker": {"w": {"command": "run"}}}})
+  assert keys["keep"].get(conf) == "s"
+  assert checked == [("tui.keys.keep", "s", conf)]
+
+  workers = declared.setting_family("todo.worker")
+  assert declared.find("todo.worker.w.command").get(conf) == "run"
+  assert keys.covers("tui.keys.keep")
+  assert not keys.covers("tui.keys")
+  assert not keys.covers("tui.keysx.a")
+  assert declared.find("tui.keys") is None
+@
+
+\subsection{The registry of declared settings}\label{SettingRegistry}
+
+The [[config]] command can list and check only the settings it knows of, so 
+the declarations are collected in a registry.
+Most programs need only one, so there is a default one, [[settings]], and 
+the module-level [[setting]] and [[setting_family]] declare into it.
+A program with several command-line interfaces, or a test, can make 
+registries of its own.
+
+A registry keeps the declarations in the order they were made, which is the 
+order a listing shows them in.
+Declaring a name again replaces the earlier declaration, keeping its place: 
+importing a module twice, as tests may, should not make the program fail.
+A setting and a family with the same name replace each other too, since 
+they would describe the same path.
+<<classes>>=
+class Settings:
+  """
+  The settings a program declares, in the order it declares them.
+  """
+
+  def __init__(self):
+    self.__declared = {}
+
+  def setting(self, name: str, **kwargs) -> Setting:
+    """
+    Declares the setting `name` in this registry and returns it; the 
+    keyword arguments are those of `Setting`.
+    """
+    return self.__declare(Setting(name, **kwargs))
+
+  def setting_family(self, prefix: str, **kwargs) -> SettingFamily:
+    """
+    Declares the family of settings below `prefix` in this registry and 
+    returns it; the keyword arguments are those of `SettingFamily`.
+    """
+    return self.__declare(SettingFamily(prefix, **kwargs))
+
+  def __declare(self, declared):
+    self.__declared[declared.name] = declared
+    return declared
+
+  def __iter__(self):
+    return iter(self.__declared.values())
+
+  <<[[Settings]] methods>>
+@
+
+Finding a setting by name is what the [[config]] command needs.
+A name may be a member of a family instead, and of several, if one prefix 
+is in another; then the longest prefix is the most specific family.
+<<[[Settings]] methods>>=
+def find(self, name: str) -> typing.Optional[Setting]:
+  """
+  Returns the declared setting `name`, or the member `name` of a declared 
+  family, or None if neither is declared.
+  """
+  declared = self.__declared.get(name)
+  if isinstance(declared, Setting):
+    return declared
+  families = [family for family in self
+              if isinstance(family, SettingFamily) and family.covers(name)]
+  if not families:
+    return None
+  family = max(families, key=lambda family: len(family.name))
+  return family[name[len(family.name) + 1:]]
+@
+
+Let's verify that a member of nested families belongs to the inner one, and
+gets its type.
+<<test functions>>=
+def test_settings_find_nested_families():
+  declared = Settings()
+  declared.setting_family("hr")
+  declared.setting_family("hr.periods", type=int)
+  member = declared.find("hr.periods.p1")
+  assert member.family.name == "hr.periods"
+  assert member.get(Config({"hr": {"periods": {"p1": "3"}}})) == 3
+  assert declared.find("hr.manager").family.name == "hr"
+@
+
+The default registry and the functions that declare into it are 
+module-level, like [[get]] and [[set]].
+<<helper functions>>=
+settings = Settings()
+
+def setting(name: str, **kwargs) -> Setting:
+  """
+  Declares the setting `name` in the default registry `settings` and returns 
+  it; the keyword arguments are those of `Setting`.
+  """
+  return settings.setting(name, **kwargs)
+
+def setting_family(prefix: str, **kwargs) -> SettingFamily:
+  """
+  Declares the family of settings below `prefix` in the default registry 
+  `settings` and returns it; the keyword arguments are those of 
+  `SettingFamily`.
+  """
+  return settings.setting_family(prefix, **kwargs)
+@
+
+Let's verify the order and the replacement, and that the module-level 
+functions declare into the default registry.
+The fixture gives each test an empty default registry 
+(\cref{DefaultConfFile}), so the declarations of one test do not show in 
+another.
+<<test functions>>=
+def test_settings_registry():
+  declared = Settings()
+  declared.setting("x", help="old")
+  declared.setting("y")
+  declared.setting("x", help="new")
+  assert [s.name for s in declared] == ["x", "y"]
+  assert declared.find("x").help == "new"
+  assert declared.find("z") is None
+
+  email = setting("email")
+  assert typerconf.settings.find("email") is email
+  family = setting_family("tui.keys")
+  assert [s.name for s in typerconf.settings] == ["email", "tui.keys"]
+@
+
+
+\section{The [[config]] command}\label{ConfigCmd}
 
 We will provide the [[config]] command as outlined above.
 If we get a path, but the user didn't use [[--set]] and provide a value, we 
