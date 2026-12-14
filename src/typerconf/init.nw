@@ -179,6 +179,10 @@ conventionally wins over an environment variable: it is the more specific
 choice.
 A program must therefore not call it with a default of its own; that would 
 defeat the environment variable below.
+A program whose own environment variable chooses the file, as scholar's 
+[[SCHOLAR_CONFIG_DIR]] does, gives it a function instead, which is asked at 
+each call and gives [[None]] when the user chose nothing; a test or a user 
+that sets the program's variable later in the process is then still heard.
 \item[The environment variable [[TYPERCONF_FILE]] ] is for whoever runs the 
 program, notably a test suite that must not touch the user's real file.
 It works without the program's cooperation, as long as the program leaves 
@@ -191,10 +195,12 @@ read from [[dirs]] at the time of the call, so [[set_app_name]] (or replacing
 CONF_FILE_ENV = "TYPERCONF_FILE"
 _conf_file_override = None
 <<helper functions>>=
-def set_conf_file(conf_file: typing.Optional[str]):
+def set_conf_file(conf_file):
   """
   Use `conf_file` as the default config file from now on, instead of
   `config.json` in the application's config directory.
+  `conf_file` may be a function without arguments, which is called each time 
+  the file is needed and returns the file, or `None` for no choice.
   `None` returns to the default.
   """
   global _conf_file_override
@@ -204,12 +210,15 @@ def default_conf_file() -> str:
   """
   Returns the path of the default config file, resolved at the time of the
   call. In order of precedence:
-  1. the file given to `set_conf_file`;
+  1. the file given to `set_conf_file`, or that its function returns;
   2. the file named by the environment variable `TYPERCONF_FILE`;
   3. `config.json` in `dirs.user_config_dir`.
   """
-  if _conf_file_override is not None:
-    return os.fspath(_conf_file_override)
+  chosen = _conf_file_override
+  if callable(chosen):
+    chosen = chosen()
+  if chosen is not None:
+    return os.fspath(chosen)
   if env_file := os.environ.get(CONF_FILE_ENV):
     return env_file
   return f"{dirs.user_config_dir}/config.json"
@@ -299,6 +308,26 @@ def test_set_conf_file_wins_over_env(tmp_path, isolated_conf_file):
 
   set_conf_file(None)
   assert default_conf_file() == str(isolated_conf_file)
+@
+
+A program whose own variable chooses the file, scholar's 
+[[SCHOLAR_CONFIG_DIR]] say, gives [[set_conf_file]] a function, which is 
+asked at each call; when it gives [[None]], the user chose nothing, and the 
+environment variable and the default apply.
+<<test functions>>=
+def test_set_conf_file_function(tmp_path, isolated_conf_file, monkeypatch):
+  monkeypatch.delenv("TYPERCONF_TEST_DIR", raising=False)
+  def own_file():
+    directory = os.environ.get("TYPERCONF_TEST_DIR")
+    return tmp_path / directory / "config.json" if directory else None
+  set_conf_file(own_file)
+  assert default_conf_file() == str(isolated_conf_file)
+  monkeypatch.setenv("TYPERCONF_TEST_DIR", "own")
+  assert default_conf_file() == str(tmp_path / "own" / "config.json")
+  set("x", "y")
+  assert json.loads((tmp_path / "own" / "config.json").read_text()) == \
+    {"x": "y"}
+  assert not isolated_conf_file.exists()
 <<test imports>>=
 import os
 @
