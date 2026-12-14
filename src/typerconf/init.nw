@@ -3358,17 +3358,50 @@ from the keyring as well as their marks.
 An entry that is gone already is no matter; a keyring we cannot reach 
 leaves the entry there, which the user is told, while the mark is removed 
 anyway, since the user asked for the setting to go.
+
+A removal also removes the objects that it leaves empty along the path, so 
+that removing [[credentials.password]] leaves no [[{"credentials": {}}]] 
+behind, which the listing shows as nothing and a reader of the file takes 
+for a setting (scholar removes them the same way).
+Only the objects along the path are looked at, from the innermost out, and 
+only one that would hold nothing else goes: an object written empty 
+elsewhere stays.
+A list is not pruned, nor an item of one, nor anything above it: removing 
+an item would renumber what a user may have written by its index.
+We find the outermost such object first and remove it in one step, rather 
+than the entry and then each object it empties, since with write back each 
+step writes the file.
+[[Config.set(path, None)]] itself still removes only the entry: a library 
+caller asked for that entry, and may well mean to fill the object again.
 <<helper functions>>=
 def remove_setting(conf: Config, path: str) -> typing.Optional[str]:
   """
-  Removes the value at `path` in `conf`, and the keyring's entries of the 
-  secrets it holds. Returns a warning if an entry is left. Raises `KeyError` 
-  if `conf` has no value at `path`.
+  Removes the value at `path` in `conf`, with the objects along `path` that 
+  it leaves empty, and the keyring's entries of the secrets it holds. 
+  Returns a warning if an entry is left. Raises `KeyError` if `conf` has no 
+  value at `path`.
   """
   conf.get(path)
   entries = own_keyring_entries(conf, path)
-  conf.set(path, None)
+  conf.set(emptied_by_removal(conf, path), None)
   return forget_keyring_entries(entries)
+
+def emptied_by_removal(conf: Config, path: str) -> str:
+  """
+  Returns the outermost path along `path` in `conf` that holds nothing but 
+  `path`, or `path` itself.
+  """
+  parts = path.split(".")
+  removed = path
+  for end in range(len(parts) - 1, 0, -1):
+    above = ".".join(parts[:end])
+    holder = conf.get(above)
+    container = conf.get(".".join(parts[:end - 1]))
+    if not isinstance(holder, dict) or len(holder) != 1 or \
+        not isinstance(container, dict):
+      break
+    removed = above
+  return removed
 
 def own_keyring_entries(conf: Config, path: str) -> typing.List[str]:
   """
@@ -3474,7 +3507,7 @@ def test_setting_secret(isolated_conf_file, isolated_keyring, monkeypatch):
 
   password.set("again")
   password.set(None)
-  assert json.loads(isolated_conf_file.read_text()) == {"credentials": {}}
+  assert json.loads(isolated_conf_file.read_text()) == {}
   assert isolated_keyring.get_password(service, "credentials.password") \
     is None
 @
@@ -4035,7 +4068,23 @@ def test_config_cmd_unset(isolated_conf_file, capsys):
     assert json.loads(isolated_conf_file.read_text()) == {"a": {"c": ""}}
 
     assert run(["a.c", "-u"]) == (0, "")
-    assert json.loads(isolated_conf_file.read_text()) == {"a": {}}
+    assert json.loads(isolated_conf_file.read_text()) == {}
+
+    isolated_conf_file.write_text(json.dumps(
+      {"x": {"y": {"z": "1"}, "w": "2"}, "e": {}}))
+    assert run(["x.y.z", "-u"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == \
+      {"x": {"w": "2"}, "e": {}}
+
+    isolated_conf_file.write_text(json.dumps({"l": [{"b": "1"}]}))
+    assert run(["l.0.b", "-u"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == {"l": [{}]}
+    isolated_conf_file.write_text(json.dumps({"l": ["x"], "k": "v"}))
+    assert run(["l.0", "-u"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == {"l": [], "k": "v"}
+    isolated_conf_file.write_text(json.dumps({"x": {"y": {"z": "1", "q": "2"}}}))
+    assert run(["x.y.z", "-u"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == {"x": {"y": {"q": "2"}}}
 @
 
 The test runs every case through both commands, so we need one way to run 
