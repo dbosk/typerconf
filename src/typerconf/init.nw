@@ -7,6 +7,7 @@ The base structure is standard.
 import platformdirs
 import argparse
 import contextlib
+import difflib
 import filelock
 import io
 import json
@@ -60,18 +61,21 @@ This also allows us to use the same function for both [[typer]] and
 [[argparse]].
 <<helper functions>>=
 def add_config_cmd(cli: typing.Union[typer.Typer, argparse._SubParsersAction],
-                   conf_path: str = None):
+                   conf_path: str = None, *,
+                   settings: "Settings" = None, strict: bool = False):
   """
   Add config command to a command-line interface `cli`.
 
   `cli` can be either a Typer instance or an argparse subparser.
 
   If `conf_path` is not None, use that file instead of the default.
+
+  <<[[settings]] and [[strict]] doc>>
   """
   if isinstance(cli, typer.Typer):
-    add_config_typer(cli, conf_path)
+    add_config_typer(cli, conf_path, settings=settings, strict=strict)
   elif isinstance(cli, argparse._SubParsersAction):
-    add_config_argparse(cli, conf_path)
+    add_config_argparse(cli, conf_path, settings=settings, strict=strict)
   else:
     raise TypeError(f"cli must be a Typer instance or an argparse subparser, "
                     f"not {type(cli)}")
@@ -2242,11 +2246,14 @@ With [[--unset]] we remove the entry at the path instead
 
 We'll start with the Typer version.
 <<helper functions>>=
-def add_config_typer(cli: typer.Typer, conf_path: str = None):
+def add_config_typer(cli: typer.Typer, conf_path: str = None, *,
+                     settings: "Settings" = None, strict: bool = False):
   """
   Add config command to Typer instance `cli`.
 
   If `conf_path` is not None, use that file instead of the default.
+
+  <<[[settings]] and [[strict]] doc>>
   """
   <<define [[config_cmd]] function>>
   <<define config subcommand as part of [[cli]]>>
@@ -2259,11 +2266,14 @@ This should be a function similar to [[add_config_typer]], but we use
 [[subparsers]] instead of [[cli]].
 <<helper functions>>=
 def add_config_argparse(subparsers: argparse._SubParsersAction,
-                        conf_path: str = None):
+                        conf_path: str = None, *,
+                        settings: "Settings" = None, strict: bool = False):
   """
   Adds the config command to the `parser` instance.
 
   If `conf_path` is not None, use that file instead of the default.
+
+  <<[[settings]] and [[strict]] doc>>
   """
   <<define [[config_cmd]] function>>
   <<add [[config]] subcommand to [[subparsers]]>>
@@ -2305,18 +2315,25 @@ Now we can construct the function that will do the actual work.
 
 def config_cmd(path: Annotated[str, path_arg] = "",
                values: Annotated[typing.List[str], value_arg] = [],
-               unset: Annotated[bool, unset_opt] = False):
+               unset: Annotated[bool, unset_opt] = False,
+               list_settings: Annotated[bool, settings_opt] = False):
   """
   <<[[config]] command doc>>
   """
+  if list_settings:
+    <<refuse [[list_settings]] with a path or a change>>
   if unset:
     <<refuse an [[unset]] without a path or with [[values]]>>
   <<load [[conf]] or exit with an error>>
-  if unset:
+  if list_settings:
+    print_settings(declared_settings(), conf)
+  elif unset:
     <<remove the entry at [[path]] or exit with an error>>
   elif values:
     <<change [[values]] to non-list if one-element list>>
+    <<check [[values]] against the setting declared at [[path]]>>
     <<set [[values]] at [[path]] or exit with an error>>
+    <<note an environment variable that wins over the file>>
   else:
     <<print the config at [[path]] or exit with an error>>
 <<[[config]] command doc>>=
@@ -2366,7 +2383,7 @@ try:
   value = conf.get(path)
 except KeyError:
   config_error(f"no such key: {path}")
-print_config(value, path)
+print_config(value, path, declared_settings())
 @
 
 Setting a value fails when the path goes through a list index that does not 
@@ -2518,18 +2535,22 @@ def test_config_cmd_unset(isolated_conf_file, capsys):
     assert json.loads(isolated_conf_file.read_text()) == {"a": {}}
 @
 
-The test runs every case through both commands, so we need one way to run
-either and see its exit status and its stderr.
+The test runs every case through both commands, so we need one way to run 
+either and see its exit status and its stderr (and its stdout, with 
+[[out]]); the keyword [[options]] are those of [[add_config_cmd]].
 <<test functions>>=
-def config_cmd_runners(capsys):
+def config_cmd_runners(capsys, out=False, **options):
   cli = typer.Typer()
-  add_config_cmd(cli)
+  add_config_cmd(cli, **options)
   parser = argparse.ArgumentParser()
-  add_config_cmd(parser.add_subparsers())
+  add_config_cmd(parser.add_subparsers(), **options)
+
+  def result(code, stdout, stderr):
+    return (code, stdout, stderr) if out else (code, stderr)
 
   def run_typer(argv):
-    result = runner.invoke(cli, argv)
-    return result.exit_code, result.stderr
+    outcome = runner.invoke(cli, argv)
+    return result(outcome.exit_code, outcome.stdout, outcome.stderr)
 
   def run_argparse(argv):
     args = parser.parse_args(["config", *argv])
@@ -2537,8 +2558,10 @@ def config_cmd_runners(capsys):
     try:
       args.func(args)
     except SystemExit as exit_info:
-      return exit_info.code, capsys.readouterr().err
-    return 0, capsys.readouterr().err
+      captured = capsys.readouterr()
+      return result(exit_info.code, captured.out, captured.err)
+    captured = capsys.readouterr()
+    return result(0, captured.out, captured.err)
 
   return [run_typer, run_argparse]
 @
@@ -2602,6 +2625,343 @@ def test_config_cmd_unset_unwritable(tmp_path):
   assert conf_file.read_text() == '{"a":{"b":"1"}}'
 @
 
+\subsection{The declared settings}\label{ConfigSettings}
+
+The command knows of the settings a program declares 
+(\cref{Settings}): it lists them, with their values and meanings, and it 
+checks a value the user sets before it stores it.
+The settings come from a registry, by default the default one, 
+[[settings]] (\cref{SettingRegistry}).
+<<[[settings]] and [[strict]] doc>>=
+`settings` is the registry of declared settings that the command lists 
+(`--settings`) and checks the values it sets against; by default, the 
+default registry `settings`. With `strict`, the command refuses to set a 
+path that is not declared.
+@
+
+We look the default registry up when the command runs, not when it is 
+added.
+A program adds the command when it builds its command-line interface, and 
+its modules may declare their settings later, when they are imported; a 
+test may also replace the default registry.
+The parameter [[settings]] hides the module's [[settings]] inside the 
+functions that add the command, so a module-level function returns it.
+<<helper functions>>=
+def default_settings() -> "Settings":
+  """
+  Returns the default registry of declared settings, `settings`.
+  """
+  return settings
+<<argument definitions for [[config_cmd]]>>=
+def declared_settings():
+  return settings if settings is not None else default_settings()
+@
+
+\subsubsection{Listing the settings}
+
+[[config --settings]] shows every declared setting, in the order of the 
+declarations: its value and where the value comes from, or where it could 
+come from if it is not set, and then what it means.
+<<argument definitions for [[config_cmd]]>>=
+settings_opt = typer.Option("--settings",
+                            help=<<[[config]] settings arg doc>>)
+<<[[config]] settings arg doc>>=
+"List the settings the program reads: their values, "
+"where the values come from and what they mean."
+@
+
+The first line names the file, since that is where the user changes a 
+setting; the rest are one or two lines per setting.
+A family shows the members that the program knows of and those that the 
+file holds, followed by the meaning they share.
+<<helper functions>>=
+def print_settings(registry: "Settings", conf: Config):
+  """
+  Prints the settings declared in `registry`: the value of each, as `conf` 
+  or the setting's environment variable or default gives it, where it comes 
+  from, and what the setting means.
+  """
+  print(f"Configuration file: {conf.conf_file}")
+  declared = list(registry)
+  if not declared:
+    print("No settings are declared.")
+  for item in declared:
+    if isinstance(item, SettingFamily):
+      members = family_members(item, conf)
+      for name in members:
+        print(setting_line(item[name], conf))
+      if not members:
+        print(setting_line(item["<...>"], conf))
+    else:
+      print(setting_line(item, conf))
+    if item.help:
+      print(f"    {item.help}")
+@
+
+The line of a setting has three forms, one for each kind of source:
+\begin{minted}{text}
+max_read = 300000 (from max_read in ~/.config/scholar/config.json)
+user_agent = scholar/1.29 (default)
+email is not set (SCHOLAR_EMAIL, or email in the file)
+\end{minted}
+A setting that is not set names the places where the user can set it.
+A value that cannot be used is shown as the error, since the program would 
+fail on it, and listing the settings is where the user looks for the 
+reason.
+<<helper functions>>=
+def setting_line(setting: Setting, conf: Config) -> str:
+  """
+  Returns the line of `config --settings` for `setting`: its value in `conf` 
+  (or from its environment variable or default) and where it comes from.
+  """
+  try:
+    value, source = setting.get_with_source(conf)
+  except SettingError as err:
+    return f"{setting.name} cannot be used: {err}"
+  if source.kind == "unset":
+    places = f"{setting.name} in the file"
+    if setting.env:
+      places = f"{setting.env}, or {places}"
+    return f"{setting.name} is not set ({places})"
+  shown = shown_value(setting, value)
+  if source.kind == "default":
+    return f"{setting.name} = {shown} (default)"
+  return f"{setting.name} = {shown} (from {source})"
+@
+
+A value is shown as its declaration redacts it, say a proxy without its 
+password, since a user may paste the listing into a bug report.
+Other values are shown as JSON, except strings, which are shown as they 
+are, like [[config]] shows them.
+<<helper functions>>=
+def shown_value(setting: Setting, value: typing.Any) -> str:
+  """
+  Returns the text that shows `value` of `setting` to a user.
+  """
+  if setting.redact:
+    return setting.redact(value)
+  if isinstance(value, str):
+    return value
+  return json.dumps(value)
+@
+
+The members of a family are those the program names and those the file 
+holds, which may include members that the program no longer knows.
+In the file, the members are the values below the prefix, not the objects 
+that hold them.
+<<helper functions>>=
+def family_members(family: SettingFamily, conf: Config) -> typing.List[str]:
+  """
+  Returns the members of `family` that the program names and those that 
+  `conf` holds, as the parts of their names after the prefix.
+  """
+  members = list(family.names()) if family.names else []
+  try:
+    stored = conf.paths(family.name)
+  except KeyError:
+    stored = []
+  for path in stored:
+    member = path[len(family.name) + 1:]
+    if member not in members and \
+        not isinstance(conf.get(path), (dict, list)):
+      members.append(member)
+  return members
+@
+
+The listing is about all settings, so a path or a change with it is a 
+mistake, which we refuse before reading the file.
+<<refuse [[list_settings]] with a path or a change>>=
+if path or values or unset:
+  config_error("--settings lists every setting; "
+               "give it without a path, --set or --unset")
+@
+
+Let's verify the listing through both commands, with each form of the 
+line, a redacted value, a value that cannot be used and two families, one 
+with known members and one without.
+We declare the settings after adding the commands, as a program whose 
+modules are imported later does.
+<<test functions>>=
+def test_config_cmd_lists_settings(isolated_conf_file, monkeypatch, capsys):
+  monkeypatch.delenv("TYPERCONF_TEST_EMAIL", raising=False)
+  monkeypatch.setenv("TYPERCONF_TEST_VIEW", "standard")
+  isolated_conf_file.write_text(json.dumps({
+    "proxy": "http://user:secret@host:8080", "n": "x",
+    "tui": {"keys": {"keep": "s"}}}))
+  runs = config_cmd_runners(capsys, out=True)
+  setting("email", env="TYPERCONF_TEST_EMAIL", help="contact address")
+  setting("proxy", redact=lambda url: "http://***@" + url.split("@")[-1])
+  setting("max_read", type=int, default=200000, help="characters to read")
+  setting("view", env="TYPERCONF_TEST_VIEW")
+  setting("n", type=int)
+  setting_family("tui.keys", names=lambda: ["quit"], help="keys of the TUI")
+  setting_family("todo.worker")
+  expected = f"""Configuration file: {isolated_conf_file}
+email is not set (TYPERCONF_TEST_EMAIL, or email in the file)
+    contact address
+proxy = http://***@host:8080 (from proxy in {isolated_conf_file})
+max_read = 200000 (default)
+    characters to read
+view = standard (from TYPERCONF_TEST_VIEW)
+n cannot be used: n in {isolated_conf_file} must be an integer, not "x"
+tui.keys.quit is not set (tui.keys.quit in the file)
+tui.keys.keep = s (from tui.keys.keep in {isolated_conf_file})
+    keys of the TUI
+todo.worker.<...> is not set (todo.worker.<...> in the file)
+"""
+  for run in runs:
+    assert run(["--settings"]) == (0, expected, "")
+    assert run(["proxy"]) == (0, "proxy = http://***@host:8080\n", "")
+    assert run(["a", "--settings"]) == \
+      (1, "", "config: --settings lists every setting; "
+              "give it without a path, --set or --unset\n")
+@
+
+A program can give the command a registry of its own, and then the command 
+lists only that one.
+<<test functions>>=
+def test_config_cmd_own_registry(isolated_conf_file, capsys):
+  own = Settings()
+  own.setting("mine")
+  setting("default_one")
+  for run in config_cmd_runners(capsys, out=True, settings=own):
+    assert run(["--settings"]) == (0, f"Configuration file: "
+                                      f"{isolated_conf_file}\n"
+                                      f"mine is not set (mine in the file)\n",
+                                   "")
+  for run in config_cmd_runners(capsys, out=True, settings=Settings()):
+    assert run(["--settings"])[1].endswith("No settings are declared.\n")
+@
+
+\subsubsection{Checking the values the user sets}
+
+A value set for a declared setting is converted to its type and checked 
+before anything is written, with the same function as reading 
+(\cref{SettingClass}), so the file can only hold values the program can 
+use.
+We store the converted value, so [[max_read -s 5]] stores the number 
+[[5]], while paths that are not declared still get the strings the user 
+typed (\cref{ConfigCmd}).
+A refusal is one line, with exit status~1, like the other errors of the 
+command (\cref{ConfigCmdErrors}).
+Several values make a list, which no setting's type accepts, so they are 
+refused by the conversion too.
+
+In strict mode, a path that is not declared is refused as well.
+That suits a program that reads only its declared settings, where an 
+unknown path is a mistyped one.
+It is optional, since some programs keep values in their config that they 
+do not read themselves: nytid's course configs hold whatever a teacher 
+wants to keep with a course.
+Strict mode applies only to setting: reading is harmless, and removing an 
+unknown path is how a user cleans up after a mistyped one.
+<<check [[values]] against the setting declared at [[path]]>>=
+declared = declared_settings().find(path)
+if declared:
+  try:
+    values = declared.parse(values, path, conf)
+  except SettingError as err:
+    config_error(err)
+elif strict:
+  config_error(unknown_setting_message(path, declared_settings()))
+@
+
+The message of an unknown path offers the closest declared names, since the 
+likely cause is a typing mistake, and lists all of them.
+A family is shown with a placeholder for its members.
+<<helper functions>>=
+def unknown_setting_message(path: str, registry: "Settings") -> str:
+  """
+  Returns the message that refuses `path`, which `registry` does not 
+  declare: the closest declared names and all of them.
+  """
+  names = [item.name for item in registry]
+  shown = [f"{item.name}.<...>" if isinstance(item, SettingFamily)
+           else item.name for item in registry]
+  message = f"no setting {path}"
+  close = difflib.get_close_matches(path, names)
+  if close:
+    message += f" (did you mean {' or '.join(close)}?)"
+  if shown:
+    return message + "; the settings are " + ", ".join(shown)
+  return message + "; no settings are declared"
+@
+
+A value stored in the file has no effect while the setting's environment 
+variable is set, which a user would otherwise discover only by surprise.
+So after storing it, we say so, on stderr, since it is a remark and not 
+the result.
+<<note an environment variable that wins over the file>>=
+if declared and declared.env and os.environ.get(declared.env):
+  print(f"config: note: {declared.env} is set, "
+        f"and wins over {path} in the file", file=sys.stderr)
+@
+
+Let's verify the checks through both commands: the converted value is 
+stored, refusals leave the file as it was, a family's check sees the 
+member, undeclared paths still store strings, and the note.
+<<test functions>>=
+def test_config_cmd_checks_declared_values(isolated_conf_file, monkeypatch,
+                                           capsys):
+  monkeypatch.delenv("TYPERCONF_TEST_N", raising=False)
+  def positive(value):
+    if value <= 0:
+      raise ValueError("must be above 0")
+  def one_key(name, value, conf):
+    if len(value) != 1:
+      raise ValueError(f"{name} takes one key")
+  content = '{"n":1}'
+  for run in config_cmd_runners(capsys):
+    setting("n", env="TYPERCONF_TEST_N", type=int, validate=positive)
+    setting("fetch", type=bool)
+    setting_family("tui.keys", validate=one_key)
+    isolated_conf_file.write_text(content)
+    for argv, message in [
+        (["n", "-s", "x"], 'config: n must be an integer, not "x"\n'),
+        (["n", "-s", "0"], "config: n: must be above 0\n"),
+        (["tui.keys.keep", "-s", "ab"],
+         "config: tui.keys.keep: tui.keys.keep takes one key\n")]:
+      assert run(argv) == (1, message)
+      assert isolated_conf_file.read_text() == content
+
+    assert run(["n", "-s", "5"]) == (0, "")
+    assert run(["fetch", "-s", "off"]) == (0, "")
+    assert run(["tui.keys.keep", "-s", "k"]) == (0, "")
+    assert run(["other", "-s", "5"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == \
+      {"n": 5, "fetch": False, "tui": {"keys": {"keep": "k"}}, "other": "5"}
+
+    monkeypatch.setenv("TYPERCONF_TEST_N", "3")
+    assert run(["n", "-s", "4"]) == \
+      (0, "config: note: TYPERCONF_TEST_N is set, and wins over n in the "
+          "file\n")
+    monkeypatch.delenv("TYPERCONF_TEST_N")
+@
+
+In strict mode an unknown path is refused, with the closest names, while 
+declared ones, members of families, reading and removing still work.
+<<test functions>>=
+def test_config_cmd_strict(isolated_conf_file, capsys):
+  content = '{"junk":"1"}'
+  for run in config_cmd_runners(capsys, strict=True):
+    setting("email")
+    setting_family("tui.keys")
+    isolated_conf_file.write_text(content)
+    assert run(["emial", "-s", "x"]) == \
+      (1, "config: no setting emial (did you mean email?); "
+          "the settings are email, tui.keys.<...>\n")
+    assert isolated_conf_file.read_text() == content
+    assert run(["email", "-s", "x"]) == (0, "")
+    assert run(["tui.keys.keep", "-s", "s"]) == (0, "")
+    assert run(["junk"]) == (0, "")
+    assert run(["junk", "-u"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == \
+      {"email": "x", "tui": {"keys": {"keep": "s"}}}
+  for run in config_cmd_runners(capsys, strict=True, settings=Settings()):
+    assert run(["x", "-s", "1"]) == \
+      (1, "config: no setting x; no settings are declared\n")
+@
+
 Now we want to use this function as the command for the [[config]] subcommand.
 For the Typer instance, we normally add a command by adding a decorator to a 
 command, but we do the following.
@@ -2631,7 +2991,7 @@ a [[def]] rather than a [[lambda]].
 (See \cref{CompletePath} for [[complete_command_path]].)
 <<argument definitions for [[config_cmd]]>>=
 def complete_config_path(incomplete: str):
-  return complete_command_path(incomplete, conf_path)
+  return complete_command_path(incomplete, conf_path, declared_settings())
 
 path_arg = typer.Argument(help=<<[[config]] path arg doc>>,
                           autocompletion=complete_config_path)
@@ -2682,6 +3042,9 @@ config_parser.add_argument("-s", "--set",
 config_parser.add_argument("-u", "--unset",
                             help=<<[[config]] unset arg doc>>,
                             action="store_true")
+config_parser.add_argument("--settings", dest="list_settings",
+                            help=<<[[config]] settings arg doc>>,
+                            action="store_true")
 @
 
 [[-s]] takes at least one value, as under Typer.
@@ -2711,7 +3074,7 @@ def config_argparse(args: argparse.Namespace):
   Calls the config command with the args from the command line.
   `args` is what the [[parser.parse_args()]] function returns.
   """
-  config_cmd(args.path, args.set, args.unset)
+  config_cmd(args.path, args.set, args.unset, args.list_settings)
 @
 
 \subsection{Testing the config command}
@@ -2965,17 +3328,34 @@ Completion runs while the user is typing, so a file that cannot be read must
 not end in a traceback in the middle of the command line; we offer nothing 
 instead, and the command itself reports the error when it is run.
 <<helper functions>>=
-def complete_command_path(initial_path: str, conf_path: str = None):
+def complete_command_path(initial_path: str, conf_path: str = None,
+                          settings: "Settings" = None):
   """
   Returns the paths starting with `initial_path` in the config file 
-  `conf_path`, or in the default config file if `conf_path` is None.
-  Returns no paths if the file cannot be read.
+  `conf_path`, or in the default config file if `conf_path` is None, 
+  followed by the names of the settings declared in `settings` that the file 
+  lacks. Returns no paths from the file if it cannot be read.
   """
   try:
-    conf = load_command_config(conf_path)
+    paths = list(complete_path(initial_path, load_command_config(conf_path)))
   except (ValueError, OSError):
-    return []
-  return complete_path(initial_path, conf)
+    paths = []
+  <<add the declared names that start with [[initial_path]] to [[paths]]>>
+  return paths
+@
+
+After the paths in the file come the declared settings that the file lacks, 
+since a user who completes a path is often looking for a setting to set.
+For a family we offer the members the program knows of.
+<<add the declared names that start with [[initial_path]] to [[paths]]>>=
+for item in settings or []:
+  if isinstance(item, SettingFamily):
+    names = [f"{item.name}.{member}"
+             for member in (item.names() if item.names else [])]
+  else:
+    names = [item.name]
+  paths += [name for name in names
+            if name.startswith(initial_path) and name not in paths]
 @
 
 Let's verify the completion of a command with its own file.
@@ -2993,6 +3373,16 @@ def test_completion_uses_conf_path(tmp_path, isolated_conf_file):
 
   assert completions(cli, "o") == ["own", "own.key"]
   assert completions(cli, "d") == []
+
+def test_completion_of_declared_settings(isolated_conf_file):
+  isolated_conf_file.write_text(json.dumps({"email": "x", "extra": 1}))
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  setting("email")
+  setting("editor")
+  setting_family("tui.keys", names=lambda: ["keep"])
+  assert completions(cli, "e") == ["email", "extra", "editor"]
+  assert completions(cli, "tui") == ["tui.keys.keep"]
 
 def test_completion_of_unreadable_file(isolated_conf_file):
   isolated_conf_file.write_text("not JSON")
@@ -3034,10 +3424,11 @@ The idea is that the config path will move from the dictionary representation
 in [[conf]] to the string representation in [[path]].
 When at the leaf, [[conf]] will contain the value and [[path]] the entire path.
 <<helper functions>>=
-def print_config(conf: Config, path: str = ""):
+def print_config(conf: Config, path: str = "", settings: "Settings" = None):
   """
   Prints the config tree contained in `conf` to stdout.
-  Optional `path` is prepended.
+  Optional `path` is prepended. Values of settings declared in `settings` 
+  are shown as their declarations redact them.
   """
   try:
     for key in conf.keys():
@@ -3055,9 +3446,9 @@ Hence, we must supply [[courses]] to prepend to [[datintro22]] to get
 [[courses.datintro22]].
 <<recurse deeper into the config tree>>=
 if path:
-  print_config(conf[key], f"{path}.{key}")
+  print_config(conf[key], f"{path}.{key}", settings)
 else:
-  print_config(conf[key], key)
+  print_config(conf[key], key, settings)
 @
 
 Finally, we get the base-case by exception.
@@ -3066,4 +3457,16 @@ a leaf, so we print it.
 Then the complete path is in [[path]], the value in [[conf]].
 <<print the leaf of config tree and return>>=
 except AttributeError:
+  <<redact [[conf]] if [[path]] is a setting that says how>>
   print(f"{path} = {conf}")
+@
+
+A leaf that is a declared setting is shown as the setting's declaration 
+redacts it, as in the listing of the settings (\cref{ConfigSettings}): 
+[[config]] without a path shows the whole file, and that is as likely to be 
+pasted into a bug report.
+<<redact [[conf]] if [[path]] is a setting that says how>>=
+declared = settings.find(path) if settings else None
+if declared and declared.redact:
+  conf = declared.redact(conf)
+@
