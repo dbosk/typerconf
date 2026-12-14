@@ -237,15 +237,24 @@ PASSWORD = config.setting("credentials.password", env="KTH_PASSWD",
 ```
 
 Then `config credentials.password -s ...` (or `PASSWORD.set(...)`)
-stores the value in the user's keyring, under the program's name, and
-only a mark in the file; the listings show that it is in the keyring,
-never the value, and `--unset` removes both. Reading goes the
-environment variable, the keyring, then a plain value an earlier version
-left in the file, which `--settings` points out, then the default. This
-needs the extra `typerconf[keyring]`. Without it, or without a keyring
-backend, the value is stored in the file, which only the user can read,
-with a warning that recommends the environment variable instead. A
-family can be secret too, `setting_family("tokens", secret=True)`.
+stores the value in the user's keyring, with the application's name (see
+`config.set_app_name`{.python} above) as the service and the path as the
+user name, and only a mark in the file. The listings show that it is in
+the keyring, never the value, and `--unset`, of the secret or of a path
+above it, removes both. A value that is not text is kept in the keyring
+as its JSON. Reading goes the environment variable, the keyring, then a
+plain value an earlier version left in the file, which `--settings`
+points out, then the default. A mark counts only at its own secret's
+path and under the application's own name, so a copied or edited file
+cannot make the program read or delete another entry; a program that
+changes its name has its users set their secrets again. This needs the
+extra `typerconf[keyring]`. Without it, without a keyring backend, or
+with a disabled keyring, the value is stored in the file, which only the
+user can read, with a warning that tells how to remove it from there
+and, if the setting has an environment variable, recommends that
+instead. A keyring that refuses the secret, a locked one say, is an
+error. A family can be secret too,
+`setting_family("tokens", secret=True)`.
 
 The command uses the settings declared when it runs, so modules can
 declare theirs after the command is added; `settings=` gives it a
