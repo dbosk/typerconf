@@ -125,6 +125,83 @@ program removes can, however, come back from the other's copy).
 The directory of the file must be writable, since the lock and the temporary 
 file go there.
 
+\subsubsection{Declaring settings}\label{DeclaringSettings}
+
+The \verb|config| command shows what the file holds.
+To tell users which settings the program reads, what they mean and where 
+their values come from, declare each setting once, next to the code that 
+reads it:
+\begin{minted}{python}
+import typerconf as config
+
+MAX_READ = config.setting(
+  "max_read", env="SCHOLAR_MAX_READ", type=int,
+  default=lambda: 200_000,
+  help="characters of a paper a model may read in a turn")
+PROXY = config.setting(
+  "proxy", env="SCHOLAR_PROXY", validate=check_proxy,
+  redact=hide_password, help="proxy for every request")
+KEYS = config.setting_family(
+  "tui.keys", names=binding_ids, validate=check_keys,
+  help="keys of the text interface")
+
+max_read = MAX_READ.get()        # SCHOLAR_MAX_READ, else the file, else 200000
+value, source = PROXY.get_with_source()
+\end{minted}
+The type is one of \verb|str| (the default), \verb|int|, \verb|float| and 
+\verb|bool| (which accepts \verb|on|/\verb|off|, \verb|yes|/\verb|no|, 
+\verb|true|/\verb|false| and \verb|1|/\verb|0|).
+A default can be a function, which is called only when no other source has 
+a value.
+\verb|validate| raises \verb|ValueError| for a value it refuses; for a family 
+it gets the member's name and the config too.
+A value that cannot be used raises \verb|config.SettingError|, whose message 
+names the setting and where the value came from.
+
+The \verb|config| command then lists the declared settings:
+\begin{minted}{text}
+$ scholar config --settings
+Configuration file: /home/user/.config/scholar/config.json
+max_read = 300000 (from max_read in /home/user/.config/scholar/config.json)
+    characters of a paper a model may read in a turn
+proxy is not set (SCHOLAR_PROXY, or proxy in the file)
+    proxy for every request
+tui.keys.keep = s (from tui.keys.keep in /home/user/.config/scholar/config.json)
+    keys of the text interface
+\end{minted}
+A value set with \verb|--set| for a declared setting is converted and 
+checked before anything is written, and stored as its type: 
+\verb|config max_read -s 5| stores the number 5.
+Paths that are not declared still store strings.
+With \verb|config.add_config_cmd(cli, strict=True)|, the command also 
+refuses to set a path that is not declared, and suggests the closest 
+declared names; leave it off when the config also holds values the program 
+does not read.
+The command uses the settings declared when it runs, so modules can declare 
+theirs after the command is added; \verb|settings=| gives it a registry of 
+its own (\verb|config.Settings()|).
+The settings read the default config file (see above), so a program whose 
+settings are in another file chooses it with \verb|config.set_conf_file|: 
+the \verb|conf_path| of \verb|add_config_cmd| changes only the file of the 
+command.
+
+A command-line option can fall back to a setting, so its help text, 
+environment variable and default are written once.
+With \verb|typer|, the function gets the final value and needs no default 
+of its own:
+\begin{minted}{python}
+@cli.command()
+def ask(max_read: Annotated[int, typer.Option(**MAX_READ.opt_kwargs())]):
+  ...
+\end{minted}
+With \verb|argparse|, the option's value is \verb|None| when it is not 
+given, and \verb|resolve| looks up the rest:
+\begin{minted}{python}
+parser.add_argument("--max-read", **MAX_READ.opt_kwargs(config.ARGPARSE))
+args = parser.parse_args()
+max_read = MAX_READ.resolve(args.max_read)
+\end{minted}
+
 \subsubsection{Without the CLI}\label{ConfigUsage}
 
 We can also use it without the CLI and application features.

@@ -133,6 +133,83 @@ programs at once are both kept (a key that one program removes can,
 however, come back from the other's copy). The directory of the file
 must be writable, since the lock and the temporary file go there.
 
+### Declaring settings {#DeclaringSettings}
+
+The `config` command shows what the file holds. To tell users which
+settings the program reads, what they mean and where their values come
+from, declare each setting once, next to the code that reads it:
+
+``` python
+import typerconf as config
+
+MAX_READ = config.setting(
+  "max_read", env="SCHOLAR_MAX_READ", type=int,
+  default=lambda: 200_000,
+  help="characters of a paper a model may read in a turn")
+PROXY = config.setting(
+  "proxy", env="SCHOLAR_PROXY", validate=check_proxy,
+  redact=hide_password, help="proxy for every request")
+KEYS = config.setting_family(
+  "tui.keys", names=binding_ids, validate=check_keys,
+  help="keys of the text interface")
+
+max_read = MAX_READ.get()        # SCHOLAR_MAX_READ, else the file, else 200000
+value, source = PROXY.get_with_source()
+```
+
+The type is one of `str` (the default), `int`, `float` and `bool` (which
+accepts `on`/`off`, `yes`/`no`, `true`/`false` and `1`/`0`). A default
+can be a function, which is called only when no other source has a
+value. `validate` raises `ValueError` for a value it refuses; for a
+family it gets the member's name and the config too. A value that cannot
+be used raises `config.SettingError`, whose message names the setting
+and where the value came from.
+
+The `config` command then lists the declared settings:
+
+``` text
+$ scholar config --settings
+Configuration file: /home/user/.config/scholar/config.json
+max_read = 300000 (from max_read in /home/user/.config/scholar/config.json)
+    characters of a paper a model may read in a turn
+proxy is not set (SCHOLAR_PROXY, or proxy in the file)
+    proxy for every request
+tui.keys.keep = s (from tui.keys.keep in /home/user/.config/scholar/config.json)
+    keys of the text interface
+```
+
+A value set with `--set` for a declared setting is converted and checked
+before anything is written, and stored as its type:
+`config max_read -s 5` stores the number 5. Paths that are not declared
+still store strings. With `config.add_config_cmd(cli, strict=True)`, the
+command also refuses to set a path that is not declared, and suggests
+the closest declared names; leave it off when the config also holds
+values the program does not read. The command uses the settings declared
+when it runs, so modules can declare theirs after the command is added;
+`settings=` gives it a registry of its own (`config.Settings()`). The
+settings read the default config file (see above), so a program whose
+settings are in another file chooses it with `config.set_conf_file`: the
+`conf_path` of `add_config_cmd` changes only the file of the command.
+
+A command-line option can fall back to a setting, so its help text,
+environment variable and default are written once. With `typer`, the
+function gets the final value and needs no default of its own:
+
+``` python
+@cli.command()
+def ask(max_read: Annotated[int, typer.Option(**MAX_READ.opt_kwargs())]):
+  ...
+```
+
+With `argparse`, the option's value is `None` when it is not given, and
+`resolve` looks up the rest:
+
+``` python
+parser.add_argument("--max-read", **MAX_READ.opt_kwargs(config.ARGPARSE))
+args = parser.parse_args()
+max_read = MAX_READ.resolve(args.max_read)
+```
+
 ### Without the CLI {#ConfigUsage}
 
 We can also use it without the CLI and application features. Then it's
