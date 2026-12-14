@@ -3819,7 +3819,18 @@ Reads values from or writes values to the config.
 
 A mistyped key is an ordinary user error, not a bug in the program, so the 
 command should say what is wrong in one line instead of showing a traceback.
-We still exit with status 1, so that scripts can detect the failure.
+We still exit with a status other than 0, so that scripts can detect the 
+failure, and the status tells two kinds of failure apart, as both parsers 
+do.
+A command line that cannot be carried out as given, options that exclude 
+each other or a name or a value that is refused, is a usage error, with 
+status~2: that is the status of Click's [[UsageError]], which Typer raises 
+for a bad parameter, and of [[argparse]]'s [[error]].
+A command line that is fine but meets a file or a keyring that cannot do 
+what it asks, a key that is not there, a file we cannot read or write, is a 
+failure of the command, with status~1, as [[git config]] gives for a key it 
+does not find.
+A script can then tell a mistake in its own call from the state it found.
 We handle this here, in the command, not in [[Config.get]]: library callers 
 rely on [[.get]] raising [[KeyError]] (nytid, for one, takes it to mean 
 \enquote{use the fallback value}).
@@ -3836,6 +3847,14 @@ def config_error(message: str):
   """
   print(f"config: {message}", file=sys.stderr)
   sys.exit(1)
+
+def config_usage_error(message: str):
+  """
+  Prints `message` as a usage error of the config command on stderr and 
+  exits with status 2: the command line cannot be carried out as given.
+  """
+  print(f"config: {message}", file=sys.stderr)
+  sys.exit(2)
 @
 
 There are three places where the command can fail; removing an entry has 
@@ -4050,8 +4069,9 @@ def config_cmd_runners(capsys, out=False, **options):
   return [run_typer, run_argparse]
 @
 
-There are three ways to ask for a removal that we refuse, in one line with
-exit status~1, before anything is written.
+There are three ways to ask for a removal that we refuse, in one line, 
+before anything is written: two usage errors, with exit status~2, and a 
+key that is not there, with status~1 (\cref{ConfigCmdErrors}).
 Without a path, [[--unset]] would remove the whole config, which is never
 what a mistyped command means.
 Together with [[--set]] it is a contradiction.
@@ -4062,27 +4082,28 @@ The first two depend only on the arguments, so we refuse them before reading
 the file: a broken file should not hide a mistake in the command.
 <<refuse an [[unset]] without a path or with [[values]]>>=
 if not path:
-  config_error("--unset needs a path")
+  config_usage_error("--unset needs a path")
 if values:
-  config_error("--unset and --set exclude each other")
+  config_usage_error("--unset and --set exclude each other")
 @
 
 <<test functions>>=
 def test_config_cmd_unset_refusals(isolated_conf_file, capsys):
   content = '{"a":{"b":"1"}}'
   refusals = {
-    ("--unset",): "config: --unset needs a path\n",
-    ("a.b", "-u", "-s", "x"): "config: --unset and --set exclude each other\n",
-    ("a.nope", "-u"): "config: no such key: a.nope\n",
+    ("--unset",): (2, "config: --unset needs a path\n"),
+    ("a.b", "-u", "-s", "x"):
+      (2, "config: --unset and --set exclude each other\n"),
+    ("a.nope", "-u"): (1, "config: no such key: a.nope\n"),
   }
   for run in config_cmd_runners(capsys):
-    for argv, message in refusals.items():
+    for argv, outcome in refusals.items():
       isolated_conf_file.write_text(content)
-      assert run(list(argv)) == (1, message)
+      assert run(list(argv)) == outcome
       assert isolated_conf_file.read_text() == content
 
     isolated_conf_file.write_text("not JSON")
-    assert run(["--unset"]) == (1, "config: --unset needs a path\n")
+    assert run(["--unset"]) == (2, "config: --unset needs a path\n")
     assert isolated_conf_file.read_text() == "not JSON"
 @
 
@@ -4287,7 +4308,7 @@ The listing is about all settings, so a path or a change with it is a
 mistake, which we refuse before reading the file.
 <<refuse [[list_settings]] with a path or a change>>=
 if path or values or unset:
-  config_error("--settings lists every setting; "
+  config_usage_error("--settings lists every setting; "
                "give it without a path, --set or --unset")
 @
 
@@ -4330,7 +4351,7 @@ todo.worker.<...> is not set (todo.worker.<...> in the file)
     assert run(["--settings"]) == (0, expected, "")
     assert run(["proxy"]) == (0, "proxy = http://***@host:8080\n", "")
     assert run(["a", "--settings"]) == \
-      (1, "", "config: --settings lists every setting; "
+      (2, "", "config: --settings lists every setting; "
               "give it without a path, --set or --unset\n")
 @
 
@@ -4425,8 +4446,8 @@ use.
 We store the converted value, so [[max_read -s 5]] stores the number 
 [[5]], while paths that are not declared still get the strings the user 
 typed (\cref{ConfigCmd}).
-A refusal is one line, with exit status~1, like the other errors of the 
-command (\cref{ConfigCmdErrors}).
+A refusal is one line, with exit status~2, since the name or the value 
+given is what is wrong, a usage error (\cref{ConfigCmdErrors}).
 A value that the setting's type says is no value, a blank one say, would 
 store nothing, and storing [[None]] removes the entry, which is what 
 [[--unset]] is for; so we refuse it and say so.
@@ -4448,17 +4469,17 @@ words on where it goes instead, and can be removed.
 <<refuse a [[path]] inside the mark of a secret>>
 declared = declared_settings().find(path)
 if declared_settings().protects(path):
-  config_error(declared_settings().credential_refusal.format(name=path))
+  config_usage_error(declared_settings().credential_refusal.format(name=path))
 <<refuse to replace declared settings below [[path]] by a value>>
 if declared:
   try:
     values = declared.parse(values, path, conf)
   except SettingError as err:
-    config_error(err)
+    config_usage_error(err)
   if values is None:
-    config_error(f"{path} cannot be set to no value; --unset removes it")
+    config_usage_error(f"{path} cannot be set to no value; --unset removes it")
 elif strict:
-  config_error(unknown_setting_message(path, declared_settings()))
+  config_usage_error(unknown_setting_message(path, declared_settings()))
 @
 
 A path above declared settings, say [[tui]] above [[tui.keys.<id>]], holds 
@@ -4471,7 +4492,7 @@ below = [f"{item.name}.<...>" if isinstance(item, SettingFamily)
          if path and (item.name.startswith(f"{path}.") or
                       isinstance(item, SettingFamily) and item.name == path)]
 if below and not declared:
-  config_error(f"{path} holds the settings {', '.join(below)}; "
+  config_usage_error(f"{path} holds the settings {', '.join(below)}; "
                f"set them one by one")
 @
 
@@ -4484,7 +4505,7 @@ keyring, so we refuse it, whether strict or not, and for [[--unset]] too.
 <<refuse a [[path]] inside the mark of a secret>>=
 mark = keyring_mark_around(conf, path)
 if mark:
-  config_error(f"{path} is a part of the mark of {mark}; "
+  config_usage_error(f"{path} is a part of the mark of {mark}; "
                f"set or unset {mark} instead")
 @
 
@@ -4547,7 +4568,7 @@ def test_config_cmd_checks_declared_values(isolated_conf_file, monkeypatch,
         (["n", "-s", "0"], "config: n: must be above 0\n"),
         (["tui.keys.keep", "-s", "ab"],
          "config: tui.keys.keep: tui.keys.keep takes one key\n")]:
-      assert run(argv) == (1, message)
+      assert run(argv) == (2, message)
       assert isolated_conf_file.read_text() == content
 
     assert run(["n", "-s", "5"]) == (0, "")
@@ -4603,10 +4624,10 @@ def test_config_cmd_type_function(isolated_conf_file, capsys):
     assert run(["tui.k", *values]) == (0, "")
     assert json.loads(isolated_conf_file.read_text()) == {"tui": {"k": "a,b"}}
     assert run(["tui.k", "-s", " "]) == \
-      (1, 'config: tui.k: must be keys such as "s" or "s,x"\n')
+      (2, 'config: tui.k: must be keys such as "s" or "s,x"\n')
     setting("blank", type=lambda value: value.strip() or None)
     assert run(["blank", "-s", " "]) == \
-      (1, "config: blank cannot be set to no value; --unset removes it\n")
+      (2, "config: blank cannot be set to no value; --unset removes it\n")
 @
 
 The check of a family member compares it with the other members in the 
@@ -4624,9 +4645,9 @@ def test_config_cmd_family_check_sees_config(isolated_conf_file, capsys):
     setting_family("tui.keys", validate=no_clash)
     isolated_conf_file.write_text(content)
     assert run(["tui.keys.keep", "-s", "q"]) == \
-      (1, "config: tui.keys.keep: q is taken\n")
+      (2, "config: tui.keys.keep: q is taken\n")
     assert run(["tui", "-s", "x"]) == \
-      (1, "config: tui holds the settings tui.keys.<...>; "
+      (2, "config: tui holds the settings tui.keys.<...>; "
           "set them one by one\n")
     assert isolated_conf_file.read_text() == content
     assert run(["tui.keys.keep", "-s", "k"]) == (0, "")
@@ -4642,7 +4663,7 @@ def test_config_cmd_strict(isolated_conf_file, capsys):
     setting_family("tui.keys")
     isolated_conf_file.write_text(content)
     assert run(["emial", "-s", "x"]) == \
-      (1, "config: no setting emial (did you mean email?); "
+      (2, "config: no setting emial (did you mean email?); "
           "the settings are email, tui.keys.<...>\n")
     assert isolated_conf_file.read_text() == content
     assert run(["email", "-s", "x"]) == (0, "")
@@ -4653,7 +4674,7 @@ def test_config_cmd_strict(isolated_conf_file, capsys):
       {"email": "x", "tui": {"keys": {"keep": "s"}}}
   for run in config_cmd_runners(capsys, strict=True, settings=Settings()):
     assert run(["x", "-s", "1"]) == \
-      (1, "config: no setting x; no settings are declared\n")
+      (2, "config: no setting x; no settings are declared\n")
 @
 
 Now we want to use this function as the command for the [[config]] subcommand.
@@ -4795,10 +4816,10 @@ def test_config_cmd_secrets(isolated_conf_file, isolated_keyring, capsys):
       "tokens.github = (hidden: a secret) (from tokens.github in the keyring)",
       "    API tokens"]
     assert completions(typer_config_cli(isolated_conf_file), "tokens.") == ["tokens.github"]
-    assert run(["tokens", "-s", "x"]) == (1, "", "config: tokens holds the "
+    assert run(["tokens", "-s", "x"]) == (2, "", "config: tokens holds the "
       "settings tokens.<...>; set them one by one\n")
     for change in [["-s", "evil"], ["-u"]]:
-      assert run(["tokens.github.keyring.username", *change]) == (1, "",
+      assert run(["tokens.github.keyring.username", *change]) == (2, "",
         "config: tokens.github.keyring.username is a part of the mark of "
         "tokens.github; set or unset tokens.github instead\n")
     assert run(["credentials", "-u"]) == (0, "", "")
@@ -5362,7 +5383,7 @@ def test_config_cmd_protects_credentials(isolated_conf_file, capsys):
                           f"tui.keys = plain\n", "")
     assert run(["scopus.api_key"]) == (0, f"scopus.api_key = {hidden}\n", "")
     assert run(["s2_api_key", "-s", "x"]) == \
-      (1, "", "config: s2_api_key looks like a credential, so it is not kept "
+      (2, "", "config: s2_api_key looks like a credential, so it is not kept "
               "in the config file; set it in the environment instead\n")
     assert isolated_conf_file.read_text() == content
     assert run(["db.password", "-s", "pw"]) == (0, "", "")
@@ -5383,5 +5404,5 @@ def test_config_cmd_own_credential_policy(isolated_conf_file, capsys):
                                               "api_key": "k"}))
     assert run([]) == (0, "card.pin = (secret)\napi_key = k\n", "")
     assert run(["bank.pin", "-s", "1"]) == \
-      (1, "", "config: 'bank.pin': use the environment\n")
+      (2, "", "config: 'bank.pin': use the environment\n")
 @

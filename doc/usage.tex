@@ -50,6 +50,9 @@ stores the empty string.
 The command refuses \verb|--unset| without a path, since that would remove 
 the whole configuration, and together with \verb|--set|.
 A key that doesn't exist gives a one-line error and exit status~1.
+A command line that the command refuses, such as options that exclude each 
+other or a value that a declared setting does not accept, is a usage error 
+with exit status~2, as Typer and \verb|argparse| give for their own.
 
 We can do this with both \texttt{typer} (and \texttt{click}) and \texttt{argparse}.
 With \texttt{typer}:
