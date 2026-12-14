@@ -147,10 +147,11 @@ MAX_READ = config.setting(
   default=lambda: 200_000,
   help="characters of a paper a model may read in a turn")
 PROXY = config.setting(
-  "proxy", env="SCHOLAR_PROXY", validate=check_proxy,
+  "proxy", env=["SCHOLAR_PROXY", "HTTPS_PROXY"], validate=check_proxy,
   redact=hide_password, help="proxy for every request")
 KEYS = config.setting_family(
-  "tui.keys", names=binding_ids, validate=check_keys,
+  "tui.keys", type=key_list, names=binding_ids, validate=check_keys,
+  defaults=default_keys, member_help=binding_meanings,
   help="keys of the text interface")
 
 max_read = MAX_READ.get()        # SCHOLAR_MAX_READ, else the file, else 200000
@@ -158,12 +159,37 @@ value, source = PROXY.get_with_source()
 ```
 
 The type is one of `str` (the default), `int`, `float` and `bool` (which
-accepts `on`/`off`, `yes`/`no`, `true`/`false` and `1`/`0`). A default
-can be a function, which is called only when no other source has a
-value. `validate` raises `ValueError` for a value it refuses; for a
-family it gets the member's name and the config too. A value that cannot
-be used raises `config.SettingError`, whose message names the setting
-and where the value came from.
+accepts `on`/`off`, `yes`/`no`, `true`/`false` and `1`/`0`), or a
+function of the program's, such as `key_list` above, which gets the
+value as the source holds it, text or a JSON value, and returns the
+value to use, which JSON must be able to store. A default can be a
+function, which is called only when no other source has a value, and so
+can a help text. With several environment variables, the first that is
+set wins. A family's `defaults` and `member_help` map its members to
+their defaults and meanings, as mappings or functions that return them,
+and `KEYS.members()` gives the members the program knows of and those
+the file holds. `validate` raises `ValueError` for a value it refuses;
+for a family it gets the member's name and the config too. A value that
+cannot be used raises `config.SettingError`, whose message names the
+setting and where the value came from; a program that would rather warn
+and go on can catch it and use `PROXY.default_value()`.
+
+An option given once for the whole program, which code deep down reads
+through the setting, overrides it until it is cleared:
+
+``` python
+@cli.callback()
+def main(proxy: Annotated[Optional[str], typer.Option()] = None):
+  PROXY.override(proxy, "--proxy")      # None clears the override
+```
+
+Then `PROXY.get_with_source()` gives the value and the source `--proxy`.
+
+Settings declared in modules that the program imports only when needed
+are still listed and checked if the program names the modules:
+`config.declared_in("scholar.snowball")` imports them when the settings
+are first listed or searched, and leaves out a module whose own
+dependency is missing, an optional package say.
 
 The `config` command then lists the declared settings:
 
@@ -172,24 +198,35 @@ $ scholar config --settings
 Configuration file: /home/user/.config/scholar/config.json
 max_read = 300000 (from max_read in /home/user/.config/scholar/config.json)
     characters of a paper a model may read in a turn
-proxy is not set (SCHOLAR_PROXY, or proxy in the file)
+proxy is not set (SCHOLAR_PROXY or HTTPS_PROXY, or proxy in the file)
     proxy for every request
-tui.keys.keep = s (from tui.keys.keep in /home/user/.config/scholar/config.json)
-    keys of the text interface
+tui.keys.<...>: keys of the text interface
+tui.keys.keep = s (default)
+    keep the paper
+tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
+    leave the text interface
 ```
 
-A value set with `--set` for a declared setting is converted and checked
-before anything is written, and stored as its type:
-`config max_read -s 5` stores the number 5. Paths that are not declared
-still store strings. With `config.add_config_cmd(cli, strict=True)`, the
-command also refuses to set a path that is not declared, and suggests
-the closest declared names; leave it off when the config also holds
-values the program does not read. The command uses the settings declared
-when it runs, so modules can declare theirs after the command is added;
-`settings=` gives it a registry of its own (`config.Settings()`). The
-settings read the default config file (see above), so a program whose
-settings are in another file chooses it with `config.set_conf_file`: the
-`conf_path` of `add_config_cmd` changes only the file of the command.
+Completing a path offers the declared settings with what they mean,
+which shells such as `zsh` show next to them. A value set with `--set`
+for a declared setting is converted and checked before anything is
+written, and stored as its type: `config max_read -s 5` stores the
+number 5. Paths that are not declared still store strings. With
+`config.add_config_cmd(cli, strict=True)`, the command also refuses to
+set a path that is not declared, and suggests the closest declared
+names; leave it off when the config also holds values the program does
+not read. A program can also keep credentials out of the file: after
+`config.protect_credentials()`, a path that no setting declares and
+whose name looks like a credential (`scopus.api_key`, `token`,
+`dbpassword`, but not `monkey`) is refused by `--set`, with advice to
+use the environment, and hidden when the config is shown. Its arguments
+give the program's own refusal, hidden text and rule. The command uses
+the settings declared when it runs, so modules can declare theirs after
+the command is added; `settings=` gives it a registry of its own
+(`config.Settings()`). The settings read the default config file (see
+above), so a program whose settings are in another file chooses it with
+`config.set_conf_file`: the `conf_path` of `add_config_cmd` changes only
+the file of the command.
 
 A command-line option can fall back to a setting, so its help text,
 environment variable and default are written once. With `typer`, the

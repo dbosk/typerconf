@@ -1400,10 +1400,14 @@ their values and meanings; a check of the values the user sets; and the
 arguments of a command-line option that falls back to the setting.
 
 This section covers the declaration and the reading: a setting 
-([[Setting]], \cref{SettingClass}), its types (\cref{SettingTypes}), 
-families of settings under a common prefix (\cref{SettingFamily}), the 
-registry that collects the declarations (\cref{SettingRegistry}) and the 
-command-line options that fall back to a setting (\cref{SettingOptions}).
+([[Setting]], \cref{SettingClass}), with its sources and the overrides a 
+program makes; its types, including the program's own functions 
+(\cref{SettingTypes}); families of settings under a common prefix, whose 
+members may have defaults and meanings of their own 
+(\cref{SettingFamily}); the registry that collects the declarations, also 
+from modules imported later, and that can keep undeclared credentials out of 
+the file (\cref{SettingRegistry}); and the command-line options that fall 
+back to a setting (\cref{SettingOptions}).
 The [[config]] command then lists and checks the declared settings 
 (\cref{ConfigSettings}).
 
