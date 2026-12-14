@@ -184,6 +184,9 @@ A program whose own environment variable chooses the file, as scholar's
 [[SCHOLAR_CONFIG_DIR]] does, gives it a function instead, which is asked at 
 each call and gives [[None]] when the user chose nothing; a test or a user 
 that sets the program's variable later in the process is then still heard.
+An empty path is no choice either, as for the environment variable below: 
+[[os.environ.get(...) and ...]] gives one for a variable that is set but 
+empty, and as a file it would leave nothing to write to.
 \item[The environment variable [[TYPERCONF_FILE]] ] is for whoever runs the 
 program, notably a test suite that must not touch the user's real file.
 It works without the program's cooperation, as long as the program leaves 
@@ -218,7 +221,7 @@ def default_conf_file() -> str:
   chosen = _conf_file_override
   if callable(chosen):
     chosen = chosen()
-  if chosen is not None:
+  if chosen is not None and os.fspath(chosen):
     return os.fspath(chosen)
   if env_file := os.environ.get(CONF_FILE_ENV):
     return env_file
@@ -334,6 +337,8 @@ def test_set_conf_file_function(tmp_path, isolated_conf_file, monkeypatch):
   assert json.loads((tmp_path / "own" / "config.json").read_text()) == \
     {"x": "y"}
   assert not isolated_conf_file.exists()
+  set_conf_file(lambda: "")
+  assert default_conf_file() == str(isolated_conf_file)
 <<test imports>>=
 import os
 @
@@ -477,7 +482,7 @@ However, it has a write back feature that we will discuss in \cref{writeback}.
 So the work in memory is done by the private method [[__set_value]], and 
 [[.set]] wraps it in the write back.
 <<Config methods for get and set>>=
-def set(self, path: str, value: typing.Any):
+def set(self, path: str, value: typing.Any, *, prune: bool = False):
   """
   Sets `value` at `path`. Any parts along the path that don't exist will be 
   created.
@@ -493,7 +498,8 @@ def set(self, path: str, value: typing.Any):
   as [["1"]] accessible after reloading from disk.
   We still cannot create index 3 in a list if it doesn't exist.
 
-  If `value` is `None`, the entry at `path` will be deleted, if it exists.
+  If `value` is `None`, the entry at `path` will be deleted, if it exists, 
+  and with `prune` also the objects along `path` that it leaves empty.
 
   <<set writeback doc>>
   """
@@ -837,7 +843,10 @@ So we check it, and say what the file holds instead, in the words of JSON
 over 4300 digits is a plain [[ValueError]] (Python's limit on converting 
 digits to an [[int]]), whose message does not name the file, and up to 
 Python~3.13 an array nested a hundred thousand deep exhausts the parser's 
-stack as a [[RecursionError]] (we tried 3.11 to 3.13; 3.14 reads it).
+stack as a [[RecursionError]] (we tried 3.11 to 3.13; 3.14 reads it, and 
+then we refuse its depth, as below).
+A file that is not UTF-8 is a [[UnicodeDecodeError]], which is a 
+[[ValueError]] too, raised by the read.
 All of them are a file that could not be decoded, which is a [[ValueError]] 
 that names the file, as before.
 A file that is empty or blank holds no settings: an empty config, as a user 
@@ -850,18 +859,45 @@ def config_data(conf_file: typing.IO) -> dict:
   not JSON or not an object.
   """
   name = getattr(conf_file, "name", conf_file)
-  text = conf_file.read()
-  if not text.strip():
-    return {}
   try:
-    data = json.loads(text)
+    text = conf_file.read()
+    data = json.loads(text) if text.strip() else {}
   except (ValueError, RecursionError) as err:
     raise ValueError(f"Config file {name} could not be decoded: {err}") \
       from None
   if not isinstance(data, dict):
     raise ValueError(f"Config file {name} must hold a JSON object, "
                      f"not {JSON_KINDS.get(type(data), type(data).__name__)}")
+  if nesting_depth(data) > MAX_CONFIG_DEPTH:
+    raise ValueError(f"Config file {name} nests deeper than "
+                     f"{MAX_CONFIG_DEPTH} levels")
   return data
+@
+
+A file that Python's parser reads may still nest too deep for the rest of 
+[[typerconf]]: merging, printing and listing go one call deeper for each 
+level, and all calls share Python's limit of a thousand frames with the 
+program's own.
+So we refuse more than a hundred levels, which leaves room for the frames 
+of each level and the program's, while a config nests a handful.
+We count the levels without recursion, a level of containers at a time, 
+since counting them recursively would fail on the very files we refuse.
+<<helper functions>>=
+def nesting_depth(data: typing.Any) -> int:
+  """
+  Returns how many levels of objects and lists `data` nests, 0 for a value 
+  that is neither.
+  """
+  depth = 0
+  level = [data]
+  while any(isinstance(value, (dict, list)) for value in level):
+    depth += 1
+    level = [inner for value in level if isinstance(value, (dict, list))
+             for inner in (value.values() if isinstance(value, dict)
+                           else value)]
+  return depth
+<<constants>>=
+MAX_CONFIG_DEPTH = 100
 <<constants>>=
 JSON_KINDS = {dict: "an object", list: "a list", str: "a string",
               bool: "true or false", int: "a number", float: "a number",
@@ -1028,14 +1064,21 @@ def test_conf_read_odd_files(tmp_path):
       Config().read_config(str(conf_file))
     assert str(error.value).startswith(message)
 
-  conf_file.write_text('{"a": ' + "[" * 100000 + "]" * 100000 + "}")
-  if sys.version_info < (3, 14):
-    with pytest.raises(ValueError) as error:
-      Config().read_config(str(conf_file))
-    assert str(error.value).startswith(
-      f"Config file {conf_file} could not be decoded: ")
-  else:
+  conf_file.write_bytes(b'{"a": "\xff"}')
+  with pytest.raises(ValueError) as error:
     Config().read_config(str(conf_file))
+  assert str(error.value).startswith(
+    f"Config file {conf_file} could not be decoded: ")
+  conf_file.write_text('{"a": ' + "[" * 150 + "]" * 150 + "}")
+  with pytest.raises(ValueError) as error:
+    Config().read_config(str(conf_file))
+  assert str(error.value) == \
+    f"Config file {conf_file} nests deeper than 100 levels"
+
+  conf_file.write_text('{"a": ' + "[" * 100000 + "]" * 100000 + "}")
+  with pytest.raises(ValueError) as error:
+    Config().read_config(str(conf_file))
+  assert str(error.value).startswith(f"Config file {conf_file} ")
 
 def test_config_cmd_odd_files(isolated_conf_file, capsys):
   for run in config_cmd_runners(capsys):
@@ -1194,6 +1237,16 @@ def test_tests_cannot_write_real_config(tmp_path, monkeypatch):
   link.symlink_to(conf_file)
   with pytest.raises(RuntimeError):
     Config({"a": 1}).write_config(str(link))
+  dotfile = tmp_path / "dotfiles" / "config.json"
+  dotfile.parent.mkdir()
+  (real / "linked").mkdir(parents=True)
+  (real / "linked" / "config.json").symlink_to(dotfile)
+  with pytest.raises(RuntimeError):
+    Config({"a": 1}).write_config(str(real / "linked" / "config.json"))
+  assert not dotfile.exists()
+  (real / "linked" / "config.json").unlink()
+  (real / "linked").rmdir()
+  real.rmdir()
   monkeypatch.delenv("PYTEST_CURRENT_TEST")
   Config({"a": 1}).write_config(str(conf_file))
   assert json.loads(conf_file.read_text()) == {"a": 1}
@@ -1376,13 +1429,20 @@ in-memory data, which may hold defaults given to the constructor
 (\cref{ConfigUsage}) that are meant to be written.
 <<set value, with write back if enabled>>=
 if not self.__conf_file:
-  self.__set_value(path, value)
+  self.__set_value(<<[[path]], or what removing it empties>>, value)
   return
 
 with config_file_lock(self.__conf_file):
   self.read_config(self.__conf_file)
-  self.__set_value(path, value)
+  self.__set_value(<<[[path]], or what removing it empties>>, value)
   self.write_config(self.__conf_file)
+@
+A removal with [[prune]] (\cref{ConfigUnset}) finds what it empties only 
+after the file is read again, under the lock: decided on the copy in 
+memory, it could remove an object that another process has since put a 
+value in.
+<<[[path]], or what removing it empties>>=
+emptied_by_removal(self, path) if prune and value is None else path
 @
 
 
@@ -1878,6 +1938,8 @@ would look like a search that found nothing, and nytid reads its option
 defaults when its commands are built, so a bad value would break every 
 command.
 Such a reader wants the value, or else the default and a word about why.
+A default that cannot be used either, one computed from the environment 
+say, leaves no value, which the reader must handle anyway.
 The warning is logged once per message, since the same reader may run many 
 times in one process, and the [[config]] command still reports the error 
 itself, as an error.
@@ -1891,7 +1953,10 @@ def get_or_default(self, conf: "Config" = None) -> typing.Any:
   try:
     return self.get(conf)
   except SettingError as err:
-    default = self.default_value()
+    try:
+      default = self.default_value()
+    except SettingError:
+      default = None
     outcome = "the default applies" if default is not None \
       else "it is ignored"
     warn_once(f"{err}; {outcome}")
@@ -1923,6 +1988,13 @@ def test_setting_get_or_default(isolated_conf_file, caplog):
     f'm in {isolated_conf_file} must be an integer, not "y"; it is ignored']
   isolated_conf_file.write_text(json.dumps({"n": 5}))
   assert n.get_or_default() == 5
+
+  bad_default = registry.setting("b", type=int, default=lambda: "seven")
+  caplog.clear()
+  with caplog.at_level(logging.WARNING):
+    assert bad_default.get_or_default() is None
+  assert caplog.messages == [
+    'the default of b must be an integer, not "seven"; it is ignored']
 @
 
 A command-line option wins over all three sources.
@@ -2689,7 +2761,6 @@ class Settings:
     self.__declared = {}
     self.__pending = []
     self.__announced = {}
-    self.__unnamed = False
     self.__renames = []
 
   def setting(self, name: str, **kwargs) -> Setting:
@@ -2722,10 +2793,27 @@ class Settings:
 
   def current_name(self, path: str) -> typing.Optional[str]:
     """
-    Returns the name of the declared setting that `path` is an old name of, 
-    or None if it is not one.
+    Returns the name that `path` is an old name of, where settings are 
+    declared at or under it, or None if it is not one.
     """
     <<follow the renames of [[path]] to its current name>>
+
+  def find_renamed(self, path: str) -> typing.Optional[Setting]:
+    """
+    Returns the declared setting at `path`, or the one that `path` is an old 
+    name of, or None.
+    """
+    declared = self.find(path)
+    if declared is None and (current := self.current_name(path)):
+      declared = self.find(current)
+    return declared
+
+  def old_paths(self, path: str) -> typing.List[str]:
+    """
+    Returns the old names of `path` and of everything renamed to a path under 
+    it, whose entries a removal of `path` must remove too.
+    """
+    <<collect the old paths of [[path]] and below>>
 
   def __iter__(self):
     self.import_pending()
@@ -2815,8 +2903,6 @@ def declared_in(self, *modules: str, names: typing.List[str] = None):
       raise ValueError("names are those of one module, given as a list")
     names = list(names)
     self.__announced[modules[0]] = names
-  else:
-    self.__unnamed = True
   self.__pending += [(module, names) for module in modules]
 
 def import_pending(self):
@@ -2824,7 +2910,9 @@ def import_pending(self):
   Imports the modules named with `declared_in` that are not imported yet.
   """
   while self.__pending:
-    self.__import(*self.__pending.pop(0))
+    entry = min(self.__pending, key=lambda entry: entry[1] is not None)
+    self.__pending.remove(entry)
+    self.__import(*entry)
 
 def __import(self, module: str, names: typing.Optional[typing.List[str]]):
   before = builtins.set(self.__declared)
@@ -3153,6 +3241,76 @@ def test_settings_declared_in_names(tmp_path, monkeypatch, capsys,
       sys.modules.pop(module, None)
 @
 
+The checks hold also when a module is named without names, whose settings 
+the registry lists, and a declaration must have the form its name says.
+A module that is left out, for want of an optional package, takes its 
+names with it.
+<<test functions>>=
+def test_settings_declared_in_names_checks(tmp_path, monkeypatch,
+                                           isolated_conf_file):
+  (tmp_path / "typerconf_test_plain.py").write_text(
+    "import typerconf\ntyperconf.setting('plain')\n")
+  (tmp_path / "typerconf_test_sneaky.py").write_text(
+    "import typerconf\ntyperconf.setting('max_read')\n"
+    "typerconf.setting('sneaky')\n")
+  (tmp_path / "typerconf_test_form.py").write_text(
+    "import typerconf\ntyperconf.setting('keys')\n")
+  (tmp_path / "typerconf_test_optional.py").write_text(
+    "import typerconf_test_absent_dependency\n")
+  (tmp_path / "typerconf_test_takes.py").write_text(
+    "import typerconf\ntyperconf.setting('other')\n"
+    "typerconf.setting('opt')\n")
+  (tmp_path / "typerconf_test_unnamed.py").write_text(
+    "import typerconf\ntyperconf.setting('unnamed')\n")
+  (tmp_path / "typerconf_test_imports.py").write_text(
+    "import typerconf, typerconf_test_unnamed\n"
+    "typerconf.setting('importer')\n")
+  monkeypatch.syspath_prepend(str(tmp_path))
+  modules = ["typerconf_test_plain", "typerconf_test_sneaky",
+             "typerconf_test_form", "typerconf_test_optional",
+             "typerconf_test_takes", "typerconf_test_unnamed",
+             "typerconf_test_imports"]
+  registry = typerconf.settings
+  try:
+    declared_in("typerconf_test_optional", names=["opt"])
+    declared_in("typerconf_test_sneaky", names=["max_read"])
+    declared_in("typerconf_test_plain")
+    assert registry.names() == ["plain", "opt", "max_read"]
+    assert registry.find("opt") is None
+    assert registry.names() == ["plain", "max_read"]
+    with pytest.raises(RuntimeError) as error:
+      registry.find("max_read")
+    assert str(error.value) == ("importing typerconf_test_sneaky declares "
+                                "sneaky, which declared_in does not name")
+    declared_in("typerconf_test_form", names=["keys."])
+    with pytest.raises(RuntimeError) as error:
+      registry.find("keys.quit")
+    assert str(error.value) == ("typerconf_test_form does not declare "
+                                "keys., which declared_in names for it")
+    declared_in("typerconf_test_takes", names=["other"])
+    with pytest.raises(RuntimeError) as error:
+      registry.find("other")
+    assert str(error.value) == ("importing typerconf_test_takes declares "
+                                "opt, which declared_in does not name")
+
+    for listed in [False, True]:
+      fresh = Settings()
+      monkeypatch.setattr(typerconf, "settings", fresh)
+      def find(name):
+        if listed:
+          return [item for item in fresh if item.name == name][0]
+        return fresh.find(name)
+      declared_in("typerconf_test_imports", names=["importer"])
+      declared_in("typerconf_test_unnamed")
+      assert find("importer").name == "importer"
+      assert find("unnamed").name == "unnamed"
+      for module in ["typerconf_test_imports", "typerconf_test_unnamed"]:
+        sys.modules.pop(module)
+  finally:
+    for module in modules:
+      sys.modules.pop(module, None)
+@
+
 The names are those of the declarations, in the form the program gives 
 them: a setting's name, a family's prefix with a dot.
 The registry lists the names it has declarations for, then those that the 
@@ -3181,6 +3339,9 @@ without names, and those that announce the name itself, or a family that
 it is a member of or the prefix of.
 Importing one may name further modules, so we look again until no module 
 still to import may declare it.
+The modules named without names go first, here and when all are imported, 
+so that their declarations are made before any module whose names are 
+checked (below).
 Searching for no name imports just the modules named without names.
 <<[[Settings]] methods>>=
 def import_owners(self, name: typing.Optional[str]):
@@ -3195,8 +3356,9 @@ def import_owners(self, name: typing.Optional[str]):
                                        for announced in entry[1])]
     if not owners:
       return
-    self.__pending.remove(owners[0])
-    self.__import(*owners[0])
+    entry = min(owners, key=lambda entry: entry[1] is not None)
+    self.__pending.remove(entry)
+    self.__import(*entry)
 
 def find_family(self, prefix: str, *, importing: bool = True) -> \
     typing.Optional[SettingFamily]:
@@ -3225,9 +3387,9 @@ form says.
 A declaration that the import made must be announced, by this module or by 
 another one, since one module may import another that declares settings of 
 its own.
-That second check is possible only when every module named announces its 
-names: a module named without them may declare anything, and an import 
-may bring it in.
+A module named without names may declare anything, so it is always 
+imported before one whose names we check, and its declarations are not new 
+then.
 The error is a [[RuntimeError]], as it is a mistake in the program, not in 
 the user's config.
 (In the module, [[set]] is [[typerconf]]'s own, which sets a value, so the 
@@ -3239,18 +3401,15 @@ for name in names:
   if not isinstance(declared, SettingFamily if family else Setting):
     raise RuntimeError(f"{module} does not declare {name}, "
                        f"which declared_in names for it")
-if not self.__unnamed:
-  announced = {name for names in self.__announced.values()
-               for name in names}
-  for name in sorted(builtins.set(self.__declared) - before):
-    shown = f"{name}." if isinstance(self.__declared[name], SettingFamily) \
-      else name
-    if shown not in announced:
-      raise RuntimeError(f"importing {module} declares {shown}, "
-                         f"which declared_in does not name")
+announced = {name for names in self.__announced.values() for name in names}
+for name in sorted(builtins.set(self.__declared) - before):
+  shown = f"{name}." if isinstance(self.__declared[name], SettingFamily) \
+    else name
+  if shown not in announced:
+    raise RuntimeError(f"importing {module} declares {shown}, "
+                       f"which declared_in does not name")
 @
 
-The module-level [[declared_in]] passes the names on.
 
 
 \subsection{Command-line options that fall back to a setting}%
@@ -3830,7 +3989,8 @@ A list is not pruned, nor an item of one, nor anything above it: removing
 an item would renumber what a user may have written by its index.
 We find the outermost such object first and remove it in one step, rather 
 than the entry and then each object it empties, since with write back each 
-step writes the file.
+step writes the file; [[Config.set]] does it with [[prune]], after it has 
+read the file again under its lock (\cref{writeback}).
 [[Config.set(path, None)]] itself still removes only the entry: a library 
 caller asked for that entry, and may well mean to fill the object again.
 <<helper functions>>=
@@ -3843,7 +4003,7 @@ def remove_setting(conf: Config, path: str) -> typing.Optional[str]:
   """
   conf.get(path)
   entries = own_keyring_entries(conf, path)
-  conf.set(emptied_by_removal(conf, path), None)
+  conf.set(path, None, prune=True)
   return forget_keyring_entries(entries)
 
 def emptied_by_removal(conf: Config, path: str) -> str:
@@ -3855,7 +4015,10 @@ def emptied_by_removal(conf: Config, path: str) -> str:
   removed = path
   for end in range(len(parts) - 1, 0, -1):
     above = ".".join(parts[:end])
-    holder = conf.get(above)
+    try:
+      holder = conf.get(above)
+    except KeyError:
+      break
     container = conf.get(".".join(parts[:end - 1]))
     if not isinstance(holder, dict) or len(holder) != 1 or \
         not isinstance(container, dict):
@@ -4305,6 +4468,50 @@ def test_config_cmd_renamed(isolated_conf_file, capsys):
       assert run(["todo.ls.other", "-s", "x"])[0] == (2 if strict else 0)
 @
 
+The old names matter wherever the command meets the file.
+Showing the file must redact a value under an old name as its setting 
+would, since the program reads it as that setting; showing the new name 
+shows the value the program reads; setting a section above a renamed 
+setting by its old name is refused like setting the old name itself; and 
+removing a family or a section removes what its old names hold too.
+A rename that is undone later, [[a]] to [[b]] and back, still says which 
+name is current.
+<<test functions>>=
+def test_config_cmd_renamed_paths(isolated_conf_file, capsys):
+  for run in config_cmd_runners(capsys, out=True):
+    renamed("pw", "account.pw")
+    setting("account.pw", secret=True)
+    renamed("proxy", "net.proxy")
+    setting("net.proxy", redact=lambda url: "http://***@" + url.split("@")[-1])
+    renamed("todo.ls", "todo.list")
+    setting("todo.list.count", type=int)
+    renamed("keys", "tui.keys")
+    setting_family("tui.keys")
+    renamed("a", "b")
+    renamed("b", "a")
+    setting("a.x")
+    isolated_conf_file.write_text(json.dumps(
+      {"pw": "s3cret", "proxy": "http://user:hunter2@host",
+       "todo": {"ls": {"count": 3}}}))
+    assert run([]) == (0, "pw = (hidden: a secret)\n"
+                          "proxy = http://***@host\n"
+                          "todo.ls.count = 3\n", "")
+    assert run(["todo.list.count"]) == (0, "todo.list.count = 3\n", "")
+    assert run(["todo.ls", "-s", "x"]) == \
+      (2, "", "config: todo.ls is now todo.list; set that instead\n")
+    assert run(["b.x", "-s", "v"]) == \
+      (2, "", "config: b.x is now a.x; set that instead\n")
+
+    for path in ["tui.keys", "tui"]:
+      isolated_conf_file.write_text(json.dumps(
+        {"keys": {"quit": "x"}, "tui": {"keys": {"keep": "s"}}}))
+      assert run([path, "-u"]) == (0, "", "")
+      assert json.loads(isolated_conf_file.read_text()) == {}
+    isolated_conf_file.write_text(json.dumps({"keys": {"quit": "x"}}))
+    assert run(["tui", "-u"]) == (0, "", "")
+    assert json.loads(isolated_conf_file.read_text()) == {}
+@
+
 A rename is a pair of paths, which the registry keeps in the order they 
 were made.
 Every declaration shares the registry's list, so that a rename made after a 
@@ -4392,38 +4599,61 @@ Setting or removing a setting by its new name removes its old entries,
 with what their removal leaves empty and their entries in the keyring, as 
 any removal does (\cref{ConfigUnset}).
 <<helper functions>>=
-def stored_old_names(conf: Config, setting: Setting) -> typing.List[str]:
+def stored_paths(conf: Config, paths: typing.List[str]) -> typing.List[str]:
   """
-  Returns the old names of `setting` that `conf` holds an entry at.
+  Returns the paths of `paths` that `conf` holds an entry at.
   """
   stored = []
-  for name in setting.old_names():
+  for path in paths:
     try:
-      conf.get(name)
+      conf.get(path)
     except KeyError:
       continue
-    stored.append(name)
+    stored.append(path)
   return stored
+
+def forget_paths(conf: Config, paths: typing.List[str]) -> typing.List[str]:
+  """
+  Removes the entries at `paths` that `conf` still holds, one may be under 
+  another. Returns the warnings of the removals.
+  """
+  return [remove_setting(conf, path)
+          for path in paths if stored_paths(conf, [path])]
 
 def forget_old_names(conf: Config, setting: Setting) -> typing.List[str]:
   """
   Removes the entries of `setting` under its old names from `conf`. Returns 
   the warnings of the removals.
   """
-  return [remove_setting(conf, name)
-          for name in stored_old_names(conf, setting)]
+  return forget_paths(conf, setting.old_names())
 <<remove the old names of the setting at [[path]]>>=
 if declared:
   for warning in filter(None, forget_old_names(conf, declared)):
     print(f"config: warning: {warning}", file=sys.stderr)
 @
 
+Removing a path by the command removes what its old names hold, and what 
+the old names of everything renamed to a path under it hold: removing 
+[[tui]] removes the old [[keys]] of [[tui.keys]] too, since the family 
+would read them otherwise.
+<<collect the old paths of [[path]] and below>>=
+paths = old_names_of(path, self.__renames)
+for old, new in self.__renames:
+  if is_at_or_under(new, path) and new != path:
+    paths += [older for older in [old, *old_names_of(old, self.__renames)]
+              if older not in paths]
+return paths
+@
+
 The command refuses to set an old name of a declared setting, as a usage 
-error, and names the new one.
-To find it we follow the renames forward, the way [[old_names_of]] follows 
-them back, until no rename applies, and then only if a setting is declared 
-there: an old name of something that is not declared is an ordinary path, 
-which the command sets unless it is strict.
+error, and names the new one; so it does for a section above one, 
+[[todo.ls]], whose value would replace the old entries the setting reads.
+To find the new name we follow the renames forward, the way 
+[[old_names_of]] follows them back, and stop at the first name that 
+declares something at it or under it: an old name of something that is not 
+declared is an ordinary path, which the command sets unless it is strict.
+Renames may undo each other, [[a]] to [[b]] and back, so we stop at a name 
+we have seen, and not before we have seen where each step leads.
 <<refuse an old name of a declared setting>>=
 current = declared_settings().current_name(path)
 if current:
@@ -4431,18 +4661,18 @@ if current:
 <<follow the renames of [[path]] to its current name>>=
 current = path
 seen = {path}
-moved = True
-while moved:
-  moved = False
+while True:
   for old, new in self.__renames:
     if is_at_or_under(current, old):
       current = new + current[len(old):]
-      moved = current not in seen
-      seen.add(current)
       break
-if current == path or self.find(current) is None:
-  return None
-return current
+  else:
+    return None
+  if current in seen:
+    return None
+  seen.add(current)
+  if declares_at(self, current):
+    return current
 @
 
 The default registry has a module-level [[renamed]], like [[setting]].
@@ -4628,8 +4858,16 @@ see the path they typed.
 try:
   value = conf.get(path)
 except KeyError:
-  config_error(f"no such key: {path}")
+  declared = declared_settings().find(path)
+  stored = declared.stored_name(conf) if declared else path
+  if stored == path:
+    config_error(f"no such key: {path}")
+  value = conf.get(stored)
 print_config(value, path, declared_settings())
+@
+A declared setting that the file holds only under an old name shows the 
+value the program reads, under the name the user asked for 
+(\cref{SettingRenames}).
 @
 
 Setting a value fails when the path goes through a list index that does not 
@@ -4759,19 +4997,17 @@ entry, and sets another value afterwards, merges its own copy back in and
 the entry returns.
 <<remove the entry at [[path]] or exit with an error>>=
 <<refuse a [[path]] inside the mark of a secret>>
-declared = declared_settings().find(path)
-old_names = stored_old_names(conf, declared) if declared else []
+old_paths = stored_paths(conf, declared_settings().old_paths(path))
 try:
   conf.get(path)
   stored = True
 except KeyError:
   stored = False
-if not stored and not old_names:
+if not stored and not old_paths:
   config_error(f"no such key: {path}")
 try:
   warnings = [remove_setting(conf, path)] if stored else []
-  if declared:
-    warnings += forget_old_names(conf, declared)
+  warnings += forget_paths(conf, old_paths)
 except KeyError as err:
   config_error(f"cannot unset {path}: {err.args[0]}")
 except OSError as err:
@@ -4779,9 +5015,9 @@ except OSError as err:
 for warning in filter(None, warnings):
   print(f"config: warning: {warning}", file=sys.stderr)
 @
-(The entries under the old names of a declared setting go with it, as 
-\cref{SettingRenames} explains, so a path whose value is only under an old 
-name is there to remove.)
+(The entries under the old names of the path, and of what was renamed to a 
+path under it, go with it, as \cref{SettingRenames} explains, so a path 
+whose values are only under old names is there to remove.)
 
 Let's verify both commands: [[--unset]] removes the entry, keeping its
 siblings, and [[-s ""]] stores an empty string.
@@ -4814,6 +5050,13 @@ def test_config_cmd_unset(isolated_conf_file, capsys):
     isolated_conf_file.write_text(json.dumps({"x": {"y": {"z": "1", "q": "2"}}}))
     assert run(["x.y.z", "-u"]) == (0, "")
     assert json.loads(isolated_conf_file.read_text()) == {"x": {"y": {"q": "2"}}}
+
+  isolated_conf_file.write_text(json.dumps({"x": {"y": {"z": "1"}}}))
+  conf = Config()
+  conf.read_config(str(isolated_conf_file), writeback=True)
+  isolated_conf_file.write_text(json.dumps({"x": {"y": {"z": "1", "q": "2"}}}))
+  remove_setting(conf, "x.y.z")
+  assert json.loads(isolated_conf_file.read_text()) == {"x": {"y": {"q": "2"}}}
 @
 
 The test runs every case through both commands, so we need one way to run 
@@ -5133,8 +5376,11 @@ def declares_at(registry: "Settings", path: str) -> bool:
 
 The listing changes nothing, so a change with it is a mistake, and so is a 
 path that declares nothing, a mistyped one say, which would list nothing.
+A path that ends in a dot, as completion offers a family's prefix, 
+[[tui.keys.]], means the path without it.
 We refuse both before reading the file, as usage errors.
 <<refuse [[list_settings]] with a change or a path that declares nothing>>=
+path = path.removesuffix(".")
 if values or unset:
   config_usage_error("--settings lists settings; "
                      "give it without --set or --unset")
@@ -5207,6 +5453,7 @@ def test_config_cmd_lists_settings_at_path(isolated_conf_file, monkeypatch,
       "email is not set (TYPERCONF_TEST_EMAIL, or email in the file)\n"
       "    contact address\n", "")
     assert run(["tui.keys", "--settings"]) == (0, head + family, "")
+    assert run(["tui.keys.", "--settings"]) == (0, head + family, "")
     assert run(["tui", "--settings"]) == \
       (0, head + "tui.theme = dark (default)\n" + family, "")
     assert run(["tui.keys.keep", "--settings"]) == \
@@ -5570,15 +5817,31 @@ def test_config_cmd_warns_of_members_left_unusable(isolated_conf_file,
     assert run(["tui.keys.other", "-s", "y"]) == (0, "")
     assert run(["theme", "-s", "y"]) == (0, "")
     assert run(["tui.keys.other", "-u"]) == (0, "")
+
+  read = []
+  def counted(value):
+    read.append(value)
+    return value
+  for run in config_cmd_runners(capsys):
+    setting_family("tokens", type=counted)
+    isolated_conf_file.write_text('{"tokens":{"a":"1","b":"2"}}')
+    read.clear()
+    assert run(["tokens.c", "-s", "3"]) == (0, "")
+    assert run(["tokens.a", "-u"]) == (0, "")
+    assert builtins.set(read) == {"3"}
 @
 
 To find those members, the command reads the other members of the family 
 before the change and again after it.
 We read each through its setting, as the program would, so the warning is 
 given exactly when the program would now refuse the member.
-A family's members are few, a dozen keys say, and it is only the change of a 
-member that reads them, so the cost is two readings of a dozen settings in 
-a command that writes a file anyway.
+Only the family's check compares a member with the others, so a family 
+without one is not read at all: its members read the same before and after.
+With a check, its members are few, a dozen keys say, and it is only the 
+change of a member that reads them, so the cost is two readings of a dozen 
+settings in a command that writes a file anyway; but a secret family with a 
+check reads each member's secret from the keyring twice, which may ask the 
+user to unlock it.
 A member that another declaration describes, a family nested in this one 
 say, is read through that one, as the program would read it.
 The warning is true whenever it is given, since it compares two readings, 
@@ -5594,7 +5857,7 @@ def usable_family_members(registry: "Settings", conf: Config,
   """
   declared = registry.find(path) if path else None
   family = getattr(declared, "family", None)
-  if family is None:
+  if family is None or family.validate is None:
     return []
   usable = []
   for name in family.members(conf):
@@ -6311,8 +6574,10 @@ A leaf that the registry's credential policy covers is hidden
 (\cref{SettingRegistry}).
 The mark of a secret is a leaf too, though an object, and shows only that 
 the secret is in the keyring (\cref{SettingSecrets}).
+A value under the old name of a setting is the setting's value to the 
+program, so it is redacted as that setting (\cref{SettingRenames}).
 <<redact [[conf]] if [[path]] is a setting that says how>>=
-declared = settings.find(path) if settings else None
+declared = settings.find_renamed(path) if settings else None
 if is_keyring_mark(conf):
   conf = "(in the keyring)"
 elif declared and declared.redact:

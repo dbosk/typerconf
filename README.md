@@ -143,8 +143,9 @@ def isolated_config(tmp_path, monkeypatch):
 A test run by `pytest` that would still write a file in the user's
 config directory gets a `RuntimeError` instead.
 
-An empty or blank file is an empty config; a file that is not JSON, or
-holds JSON that is not an object, is an error that names the file.
+An empty or blank file is an empty config; a file that is not JSON,
+holds JSON that is not an object, or nests deeper than a hundred levels,
+is an error that names the file.
 
 The file is written atomically and readable only by its owner, so a
 failed write leaves the old file intact. Writing back takes a lock and
