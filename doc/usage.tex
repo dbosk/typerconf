@@ -51,6 +51,8 @@ Removing an entry also removes the objects that it leaves empty along its
 path, so no \verb|"schedule": {}| is left behind.
 The command refuses \verb|--unset| without a path, since that would remove 
 the whole configuration, and together with \verb|--set|.
+It refuses \verb|--set| without a path too, and a path with an empty part, 
+such as \verb|tui.keys.|.
 A key that doesn't exist gives a one-line error and exit status~1.
 A command line that the command refuses, such as options that exclude each 
 other or a value that a declared setting does not accept, is a usage error 

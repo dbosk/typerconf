@@ -54,7 +54,8 @@ Up to version 2 an empty string removed the entry; now `-s ""` stores
 the empty string. Removing an entry also removes the objects that it
 leaves empty along its path, so no `"schedule": {}` is left behind. The
 command refuses `--unset` without a path, since that would remove the
-whole configuration, and together with `--set`. A key that doesn't exist
+whole configuration, and together with `--set`. It refuses `--set`
+without a path too, and a path with an empty part, such as `tui.keys.`. A key that doesn't exist
 gives a one-line error and exit status 1. A command line that the
 command refuses, such as options that exclude each other or a value that
 a declared setting does not accept, is a usage error with exit status 2,
