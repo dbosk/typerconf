@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import difflib
 import filelock
+import importlib
 import io
 import json
 import logging
@@ -2271,6 +2272,7 @@ class Settings:
 
   def __init__(self):
     self.__declared = {}
+    self.__pending = []
 
   def setting(self, name: str, **kwargs) -> Setting:
     """
@@ -2291,7 +2293,8 @@ class Settings:
     return declared
 
   def __iter__(self):
-    return iter(self.__declared.values())
+    self.import_pending()
+    return iter(list(self.__declared.values()))
 
   <<[[Settings]] methods>>
 @
@@ -2305,6 +2308,7 @@ def find(self, name: str) -> typing.Optional[Setting]:
   Returns the declared setting `name`, or the member `name` of a declared 
   family, or None if neither is declared.
   """
+  self.import_pending()
   declared = self.__declared.get(name)
   if isinstance(declared, Setting):
     return declared
@@ -2334,6 +2338,48 @@ def test_settings_find_nested_families():
   assert reversed_order.find("hr.periods.p1").family.name == "hr.periods"
 @
 
+A program declares its settings in the modules that read them, and some of 
+those modules are imported only when they are needed, such as the module of 
+a subcommand that is rarely run, or one that needs an optional package.
+The [[config]] command must still know of their settings, so a program can 
+name such modules to the registry.
+We import them when the registry is first listed or searched, which is when 
+their declarations are needed, and not before, since importing them is the 
+cost the program avoids.
+They are all imported before the registry is read, so that their 
+declarations cannot change it while it is being listed; a module that 
+names further modules adds them to those still to import.
+
+A module that cannot be imported because one of its own dependencies is 
+missing, an optional package that is not installed, has no settings that 
+apply, so we leave it out with a warning.
+A module that is not found itself is a mistake in the program, a misspelt 
+name say, and the error is raised.
+<<[[Settings]] methods>>=
+def declared_in(self, *modules: str):
+  """
+  Names modules that declare settings in this registry, to import when the 
+  registry is first listed or searched. A module whose own dependency is 
+  missing is left out with a warning.
+  """
+  self.__pending += modules
+
+def import_pending(self):
+  """
+  Imports the modules named with `declared_in` that are not imported yet.
+  """
+  while self.__pending:
+    module = self.__pending.pop(0)
+    try:
+      importlib.import_module(module)
+    except ModuleNotFoundError as err:
+      if err.name is None or module == err.name or \
+          module.startswith(f"{err.name}."):
+        raise
+      logging.getLogger(__name__).warning(
+        "the settings of %s are left out: %s", module, err)
+@
+
 The default registry and the functions that declare into it are 
 module-level, like [[get]] and [[set]].
 <<helper functions>>=
@@ -2353,6 +2399,13 @@ def setting_family(prefix: str, **kwargs) -> SettingFamily:
   `SettingFamily`.
   """
   return settings.setting_family(prefix, **kwargs)
+
+def declared_in(*modules: str):
+  """
+  Names modules that declare settings in the default registry `settings`, 
+  to import when it is first listed or searched.
+  """
+  settings.declared_in(*modules)
 @
 
 Let's verify the order and the replacement, and that the module-level 
@@ -2374,6 +2427,42 @@ def test_settings_registry():
   assert typerconf.settings.find("email") is email
   family = setting_family("tui.keys")
   assert [s.name for s in typerconf.settings] == ["email", "tui.keys"]
+@
+
+Let's verify that modules named to a registry are imported only when it is 
+first listed or searched, that a module whose dependency is missing is left 
+out with a warning, and that a misspelt module is an error.
+The modules are real files, which we import from a temporary directory and 
+remove from [[sys.modules]] again, so that no other test sees them.
+<<test functions>>=
+def test_settings_declared_in(tmp_path, monkeypatch, caplog):
+  (tmp_path / "typerconf_test_lazy.py").write_text(
+    "import typerconf\ntyperconf.setting('lazy', help='declared lazily')\n")
+  (tmp_path / "typerconf_test_found.py").write_text(
+    "import typerconf\ntyperconf.setting('found')\n")
+  (tmp_path / "typerconf_test_needs.py").write_text(
+    "import typerconf_test_absent_dependency\n")
+  monkeypatch.syspath_prepend(str(tmp_path))
+  try:
+    declared_in("typerconf_test_lazy", "typerconf_test_needs")
+    assert "typerconf_test_lazy" not in sys.modules
+    with caplog.at_level(logging.WARNING):
+      assert [s.name for s in typerconf.settings] == ["lazy"]
+    assert "typerconf_test_absent_dependency" in caplog.text
+
+    typerconf.settings.declared_in("typerconf_test_found")
+    assert typerconf.settings.find("found").name == "found"
+
+    typerconf.settings.declared_in("typerconf_test_misspelt")
+    with pytest.raises(ModuleNotFoundError):
+      typerconf.settings.find("lazy")
+  finally:
+    for module in ("typerconf_test_lazy", "typerconf_test_found",
+                   "typerconf_test_needs"):
+      sys.modules.pop(module, None)
+<<test imports>>=
+import logging
+import sys
 @
 
 
