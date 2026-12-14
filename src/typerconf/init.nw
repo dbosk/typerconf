@@ -1578,8 +1578,20 @@ the value is the same whichever of the two reads it (\cref{SettingOptions}).
 env = self.env_set()
 if env:
   source = Source("env", env)
-  return self.parse(os.environ[env], source.where, conf), source
+  value = self.parse(os.environ[env], source.where, conf)
+  if value is not None:
+    return value, source
 <<[[Setting]] methods>>=
+def source_over_file(self) -> typing.Optional[Source]:
+  """
+  Returns the source that wins over the file now, the program's override or 
+  the setting's environment variable, or None if neither does.
+  """
+  if self.name in self.__overrides:
+    return self.__overrides[self.name][1]
+  env = self.env_set()
+  return Source("env", env) if env else None
+
 def env_set(self) -> typing.Optional[str]:
   """
   Returns the first of the setting's environment variables that is set, 
@@ -1596,7 +1608,9 @@ Without a [[conf]] we read the default file now, at the time of the call
 names the file we actually read.
 A [[conf]] given by the program names its file if it has one, that is, if 
 it writes back to it (\cref{writeback}).
-A [[null]] in the file counts as not set, as [[None]] does in the program.
+A [[null]] in the file counts as not set, as [[None]] does in the program, 
+and so does a value that the setting's type says is no value, in the file or 
+in the variable (\cref{SettingTypes}).
 <<return the value in [[conf]] if it has one>>=
 if conf is None:
   conf_file = default_conf_file()
@@ -1610,10 +1624,17 @@ except KeyError:
   value = None
 if value is not None:
   source = Source("file", f"{self.name} in {conf_file}")
-  return self.parse(value, source.where, conf), source
+  value = self.parse(value, source.where, conf)
+  if value is not None:
+    return value, source
 @
 
-The default is the program's own value, so we take it as it is.
+The default is the program's own value, but it is converted like the 
+others when it is used, so that a default computed by a function, or mapped 
+to a family's member, has the setting's type too (a constant default is 
+already converted when the setting is declared).
+We do not validate it: it is the program's, and a default that breaks the 
+program's own rule is a mistake that its tests should find.
 A function that returns [[None]] means that there is no default after all, 
 for instance a proxy that depends on the network.
 <<return the default if there is one>>=
@@ -1627,11 +1648,14 @@ needs the default by itself, so it is a method of its own.
 <<[[Setting]] methods>>=
 def default_value(self) -> typing.Any:
   """
-  Returns the default of the setting, calling it if it is a function, or None 
-  if there is none. A program that catches `SettingError` from `.get` can 
+  Returns the default of the setting, calling it if it is a function, 
+  converted to the setting's type, or None if there is none. A program that catches `SettingError` from `.get` can 
   fall back to it.
   """
-  return self.default() if callable(self.default) else self.default
+  default = self.default() if callable(self.default) else self.default
+  if default is None:
+    return None
+  return self.convert(default, f"the default of {self.name}")
 @
 
 A command-line option wins over all three sources.
@@ -1663,14 +1687,15 @@ The overrides of a family's members are kept by the family, since
 def override(self, value: typing.Any, where: str = "the program"):
   """
   Makes `value` the value of the setting, over every other source, with 
-  `where`, e.g. the option that gave it, as its source; `None` clears the 
-  override. Raises `SettingError` for a value the setting cannot use.
+  `where`, e.g. the option that gave it, as its source; `None`, or a value 
+  that the type says is no value, clears the override. Raises `SettingError` for a value the setting cannot use.
   """
+  if value is not None:
+    value = self.parse(value, where)
   if value is None:
     self.__overrides.pop(self.name, None)
   else:
-    self.__overrides[self.name] = (self.parse(value, where),
-                                   Source("override", where))
+    self.__overrides[self.name] = (value, Source("override", where))
 @
 
 Parsing turns a value from a source into one of the setting's type, then 
@@ -1687,11 +1712,14 @@ def parse(self, value: typing.Any, where: str = None,
           conf: "Config" = None) -> typing.Any:
   """
   Returns `value` converted to the type of the setting and checked by its 
-  validation. Raises `SettingError` whose message starts with `where` (by 
-  default the name of the setting).
+  validation, or None if the type says that it is no value. Raises 
+  `SettingError` whose message starts with `where` (by default the name of 
+  the setting).
   """
   where = where or self.name
   value = self.convert(value, where)
+  if value is None:
+    return None
   try:
     self.check(value, conf)
   except ValueError as err:
@@ -1703,17 +1731,30 @@ The conversion depends on what the type is.
 One of the four types gives our own message, which shows the value unless 
 the setting redacts it.
 A function of the program's gives its own message, and we only say where 
-the value came from, as for [[validate]]; we take [[TypeError]] too, which 
-is what Python raises for a value of the wrong kind, a list say.
-What the function returns must be something JSON can store, since the 
-command writes it to the file (\cref{ConfigSettings}): we check that here, 
-so that no source can give the program a value that the file could not hold 
-either.
+the value came from, as for [[validate]].
+We take whatever it raises, since a function written for text may fail in 
+any way on a JSON value that someone wrote by hand, and a listing of the 
+settings should say so rather than end in a traceback.
+For a setting that redacts its values we do not show the function's 
+message, since Python's own messages quote the value 
+([[invalid literal for int() with base 10: 'hunter2']]).
+
+A function may return [[None]] to say that the value is no value, a blank 
+one say; then the next source is asked, as for a blank variable 
+(\cref{SettingClass}).
+Otherwise its result must be something JSON can store, since the command 
+writes it to the file (\cref{ConfigSettings}), and something the function 
+accepts itself, since what the file holds is read through the function 
+again: a function that splits text into a list would store a list and then 
+fail on every later read.
+We check both here, so that no source can give the program a value that 
+the file could not hold or give back.
 <<[[Setting]] methods>>=
 def convert(self, value: typing.Any, where: str) -> typing.Any:
   """
-  Returns `value` converted by the type of the setting. Raises 
-  `SettingError` whose message starts with `where`.
+  Returns `value` converted by the type of the setting, or None if the type 
+  says that it is no value. Raises `SettingError` whose message starts with 
+  `where`.
   """
   if self.type in SETTING_TYPES:
     try:
@@ -1724,13 +1765,24 @@ def convert(self, value: typing.Any, where: str) -> typing.Any:
       raise SettingError(f"{where} {err}") from None
   try:
     value = self.type(value)
-  except (ValueError, TypeError) as err:
+  except Exception as err:
+    if self.redact:
+      err = "its type does not accept the value"
     raise SettingError(f"{where}: {err}") from None
+  if value is None:
+    return None
   try:
     json.dumps(value, allow_nan=False)
   except (ValueError, TypeError):
     raise SettingError(f"{where}: its type gives a value "
                        f"that JSON cannot store") from None
+  try:
+    same = self.type(value) == value
+  except Exception:
+    same = False
+  if not same:
+    raise SettingError(f"{where}: its type does not accept "
+                       f"the value it gives")
   return value
 
 def check(self, value: typing.Any, conf: "Config" = None):
@@ -2044,6 +2096,44 @@ def test_setting_type_function_must_give_json():
       "p in the config: its type gives a value that JSON cannot store"
 @
 
+The file holds what the function returns, and it is read again through the 
+function, so the function must accept its own values: one that does not, 
+like splitting text into a list, is refused before it can store anything.
+Whatever the function raises is the setting's error, not a traceback, and 
+for a setting that redacts its values the function's message is not shown, 
+since a message such as Python's [[invalid literal for int()]] quotes the 
+value.
+A function may say that a value is no value, by returning [[None]]: then the 
+next source is asked, as for a blank variable, so that a program can count a 
+blank value in the file as not set.
+<<test functions>>=
+def test_setting_type_function_rules(monkeypatch):
+  tags = Settings().setting("tags", type=lambda value: value.split(","))
+  for stored in ("a,b", ["a"]):
+    with pytest.raises(SettingError) as error:
+      tags.get(Config({"tags": stored}))
+    assert str(error.value).startswith("tags in the config: ")
+  with pytest.raises(SettingError) as error:
+    tags.get(Config({"tags": "a,b"}))
+  assert str(error.value) == \
+    "tags in the config: its type does not accept the value it gives"
+
+  pw = Settings().setting("pw", type=lambda value: int(value),
+                          redact=lambda value: "***")
+  with pytest.raises(SettingError) as error:
+    pw.get(Config({"pw": "hunter2"}))
+  assert str(error.value) == \
+    "pw in the config: its type does not accept the value"
+
+  monkeypatch.setenv("TYPERCONF_TEST_E", "none")
+  email = Settings().setting(
+    "email", env="TYPERCONF_TEST_E", default="d@x",
+    type=lambda value: None if value.strip() in ("", "none") else value)
+  assert email.get_with_source(Config({"email": "  "})) == \
+    ("d@x", Source("default", "default"))
+  assert email.get(Config({"email": "me@x"})) == "me@x"
+@
+
 A constant default is converted when the setting is declared, so that it has 
 the setting's type like any other value, and a default that cannot be is a 
 mistake in the program that shows at once.
@@ -2053,6 +2143,20 @@ def test_setting_constant_default():
   with pytest.raises(SettingError) as error:
     Settings().setting("n", type=int, default="five")
   assert str(error.value) == 'the default of n must be an integer, not "five"'
+@
+
+A default that is a function, or that a family maps its member to, is 
+converted when it is used, like any other value.
+<<test functions>>=
+def test_setting_defaults_converted():
+  m = Settings().setting("m", type=int, default=lambda: "7")
+  assert m.get(Config()) == 7
+  assert m.default_value() == 7
+  n = Settings().setting_family("n", type=int, defaults={"a": "5", "c": "x"})
+  assert n["a"].get(Config()) == 5
+  with pytest.raises(SettingError) as error:
+    n["c"].get(Config())
+  assert str(error.value) == 'the default of n.c must be an integer, not "x"'
 @
 
 The error for a value of the wrong type shows the value, which helps the user 
@@ -2362,8 +2466,10 @@ We log that at the level of information, not as a warning: for a user
 without the optional package it is the normal state, and Python prints 
 warnings on stderr even when the program has not set up logging, on every 
 run, in the middle of a shell's completion too.
-A module that is not found itself is a mistake in the program, a misspelt 
-name say, and the error is raised.
+A missing module in the program's own top-level package is different, be it 
+the module named, its package or a module that it imports from the program: 
+that is a mistake in the program, a misspelt name say, and the error is 
+raised.
 <<[[Settings]] methods>>=
 def declared_in(self, *modules: str):
   """
@@ -2382,8 +2488,8 @@ def import_pending(self):
     try:
       importlib.import_module(module)
     except ModuleNotFoundError as err:
-      if err.name is None or module == err.name or \
-          module.startswith(f"{err.name}."):
+      if err.name is None or \
+          err.name.split(".")[0] == module.split(".")[0]:
         raise
       logging.getLogger(__name__).info(
         "the settings of %s are left out: %s", module, err)
@@ -2402,6 +2508,12 @@ So the registry can protect the paths that no declaration covers and whose
 names look like credentials: the [[config]] command refuses to set them, 
 saying where they go instead, and hides their values when it shows the 
 config (\cref{ConfigSettings}).
+The prefix of a declared family is the family's, so it is not covered 
+either: scholar's [[tui.keys]], which a user may set to a plain text by 
+mistake, is not a credential although [[keys]] is in its name.
+The [[config]] command shows a list as one value, so a list that holds 
+an object with a credential's name in it, such as a list of accounts with 
+their passwords, is hidden as a whole.
 It is a policy, and off unless the program turns it on: a program may store 
 such paths on purpose, as kthutils did before version~3 could keep them in 
 the keyring.
@@ -2424,7 +2536,31 @@ def protects(self, path: str) -> bool:
   Returns True if the credential policy of the registry covers `path`.
   """
   match = getattr(self, "credential_match", None)
-  return bool(match) and self.find(path) is None and match(path)
+  if not match or self.find(path) is not None or \
+      any(item.name == path for item in self):
+    return False
+  return match(path)
+
+def hides(self, path: str, value: typing.Any) -> bool:
+  """
+  Returns True if the credential policy hides `value` at `path`: if it 
+  covers `path`, or `value` holds a key that looks like a credential.
+  """
+  if not getattr(self, "credential_match", None):
+    return False
+  return self.protects(path) or holds_credential(value, self.credential_match)
+<<helper functions>>=
+def holds_credential(value: typing.Any, match: typing.Callable) -> bool:
+  """
+  Returns True if `value`, a JSON value, holds a key at any depth that 
+  `match` says is a credential.
+  """
+  if isinstance(value, dict):
+    return any(match(str(key)) or holds_credential(inner, match)
+               for key, inner in value.items())
+  if isinstance(value, list):
+    return any(holds_credential(inner, match) for inner in value)
+  return False
 <<constants>>=
 CREDENTIAL_REFUSAL = ("{name} looks like a credential, so it is not kept "
                       "in the config file; set it in the environment instead")
@@ -2525,6 +2661,9 @@ def test_settings_registry():
   assert [s.name for s in declared] == ["x", "y"]
   assert declared.find("x").help == "new"
   assert declared.find("z") is None
+  for item in declared:
+    declared.setting(f"{item.name}2")
+  assert [s.name for s in declared] == ["x", "y", "x2", "y2"]
 
   email = setting("email")
   assert typerconf.settings.find("email") is email
@@ -2534,7 +2673,8 @@ def test_settings_registry():
 
 Let's verify that modules named to a registry are imported only when it is 
 first listed or searched, that a module whose dependency is missing is left 
-out, which is logged, and that a misspelt module is an error.
+out, which is logged, while a misspelt module, a misspelt package and an 
+error in the program's own package are errors.
 The modules are real files, which we import from a temporary directory and 
 remove from [[sys.modules]] again, so that no other test sees them.
 <<test functions>>=
@@ -2543,25 +2683,35 @@ def test_settings_declared_in(tmp_path, monkeypatch, caplog):
     "import typerconf\ntyperconf.setting('lazy', help='declared lazily')\n")
   (tmp_path / "typerconf_test_found.py").write_text(
     "import typerconf\ntyperconf.setting('found')\n")
+  (tmp_path / "typerconf_test_second.py").write_text(
+    "import typerconf\ntyperconf.setting('second')\n")
+  package = tmp_path / "typerconf_test_pkg"
+  package.mkdir()
+  (package / "__init__.py").write_text("")
+  (package / "tui.py").write_text("import typerconf_test_pkg.tui_bindngs\n")
   (tmp_path / "typerconf_test_needs.py").write_text(
     "import typerconf_test_absent_dependency\n")
   monkeypatch.syspath_prepend(str(tmp_path))
   try:
-    declared_in("typerconf_test_lazy", "typerconf_test_needs")
+    declared_in("typerconf_test_lazy", "typerconf_test_needs",
+                "typerconf_test_second")
     assert "typerconf_test_lazy" not in sys.modules
     with caplog.at_level(logging.INFO):
-      assert [s.name for s in typerconf.settings] == ["lazy"]
+      assert [s.name for s in typerconf.settings] == ["lazy", "second"]
     assert "typerconf_test_absent_dependency" in caplog.text
 
     typerconf.settings.declared_in("typerconf_test_found")
     assert typerconf.settings.find("found").name == "found"
 
-    typerconf.settings.declared_in("typerconf_test_misspelt")
-    with pytest.raises(ModuleNotFoundError):
-      typerconf.settings.find("lazy")
+    for module in ("typerconf_test_misspelt", "typerconf_test_pkgx.tui",
+                   "typerconf_test_pkg.tui"):
+      typerconf.settings.declared_in(module)
+      with pytest.raises(ModuleNotFoundError):
+        typerconf.settings.find("lazy")
   finally:
     for module in ("typerconf_test_lazy", "typerconf_test_found",
-                   "typerconf_test_needs"):
+                   "typerconf_test_needs", "typerconf_test_second",
+                   "typerconf_test_pkg", "typerconf_test_pkg.tui"):
       sys.modules.pop(module, None)
 <<test imports>>=
 import logging
@@ -2592,10 +2742,14 @@ The two differ in how the default reaches the function.
 In both cases the function's own default must not be the setting's value, 
 since a default is evaluated when the function is defined, at import, which 
 is too early to read the file (\cref{DefaultConfFile}).
-Typer can compute the default itself, when the command runs: it takes the 
-environment variable ([[envvar]]) and otherwise calls [[default_factory]], 
-only when the option is not given, and not to show the help, which instead 
-shows the text of [[show_default]].
+Typer can compute the default itself, when the command runs: it calls 
+[[default_factory]] only when the option is not given, and not to show the 
+help, which instead shows the text of [[show_default]].
+Typer could also read the environment variable ([[envvar]]), but then it 
+would read it before the default, so before an override 
+(\cref{SettingClass}), and by its own rules, which take a blank variable as 
+a value; so we leave the variables to the setting, which reads them in the 
+default, and name them in the text of the default instead.
 So under Typer the function gets the final value and has no default of its 
 own.
 [[argparse]] has neither, so its default is [[None]] and the program 
@@ -2628,13 +2782,13 @@ We describe the default rather than compute it, since computing it may be
 expensive and the help is shown more often than the default is needed; a 
 computed default is \enquote{its default}.
 <<[[Setting]] methods>>=
-def fallback_text(self, with_env: bool = True) -> str:
+def fallback_text(self) -> str:
   """
   Describes where the value comes from when it is not given on the command 
   line, e.g. `SCHOLAR_MAX_READ, else max_read in the config file, else 7`.
   """
   sources = []
-  if with_env and self.env_names:
+  if self.env_names:
     sources.append(" or ".join(self.env_names))
   sources.append(f"{self.name} in the config file")
   if callable(self.default):
@@ -2644,28 +2798,23 @@ def fallback_text(self, with_env: bool = True) -> str:
   return ", else ".join(sources)
 @
 
-Typer shows the environment variable by itself, so its default text leaves 
-it out.
-The value from the command line or the variable is converted by Typer, from 
-the type of the parameter, but not by the setting's type, which may be a 
-function of the program's, and it is not checked.
-So the option's callback parses it.
+The value from the command line is converted by Typer, from the type of the 
+parameter, but not by the setting's type, which may be a function of the 
+program's, and it is not checked.
+So the option's callback parses it, and a value that the type says is no 
+value leaves the option to the setting, as if it were not given.
 The callback also gets the default, the value we gave Typer from the 
-setting, which is parsed already and must not be parsed twice: a function 
-need not give the same value when it is applied to its own result.
+setting, which is parsed already, so we pass it on as it is.
 Typer tells where the value came from when the callback takes the context 
 and the parameter.
 An error in either place, a bad value in the file, or a file that cannot be 
 read or is not valid JSON, becomes Typer's [[BadParameter]]: a usage error 
 naming the option, with exit status~2, rather than a traceback.
 <<return the keyword arguments for [[typer.Option]]>>=
-kwargs = {"help": self.help,
-          "default_factory": self.__typer_default,
-          "show_default": self.fallback_text(with_env=False),
-          "callback": self.__typer_check}
-if self.env_names:
-  kwargs["envvar"] = self.env_names
-return kwargs
+return {"help": self.help,
+        "default_factory": self.__typer_default,
+        "show_default": self.fallback_text(),
+        "callback": self.__typer_check}
 <<[[Setting]] methods>>=
 def __typer_default(self):
   try:
@@ -2679,9 +2828,10 @@ def __typer_check(self, ctx: typer.Context, param: typer.CallbackParam,
   if value is None or source.name == "DEFAULT":
     return value
   try:
-    return self.parse(value, param.opts[0])
+    value = self.parse(value, param.opts[0])
   except SettingError as err:
     raise typer.BadParameter(str(err))
+  return value if value is not None else self.__typer_default()
 @
 
 Under [[argparse]] we convert and check in the option's type function.
@@ -2805,17 +2955,16 @@ def test_setting_option_argparse(isolated_conf_file, monkeypatch, capsys):
     n.opt_kwargs("click")
 @
 
-Typer converts a value from the command line or the variable by the type of 
-the parameter, so the setting's own type, a function here, must still be 
-applied to it; a value that came from the setting, by the default, already 
-was, and must not be again.
-We use a type that marks each value it reads, so that we see how many times 
-it was applied.
+Typer converts a value from the command line by the type of the parameter, 
+so the setting's own type, a function here, must still be applied to it, 
+as it is to the values from the setting's sources.
+We use a type that marks the values it reads.
 <<test functions>>=
 def test_setting_option_typer_type_function(isolated_conf_file, monkeypatch):
   monkeypatch.delenv("TYPERCONF_TEST_M", raising=False)
-  marked = Settings().setting("m", env="TYPERCONF_TEST_M",
-                              type=lambda value: f"{value}!")
+  marked = Settings().setting(
+    "m", env="TYPERCONF_TEST_M",
+    type=lambda value: value if value.endswith("!") else f"{value}!")
   cli = typer.Typer()
   @cli.command()
   def show(value: Annotated[str, typer.Option("--m", **marked.opt_kwargs())]):
@@ -2840,22 +2989,56 @@ def test_setting_option_typer_several_env(isolated_conf_file, monkeypatch):
   @cli.command()
   def show(value: Annotated[str, typer.Option("--p", **p.opt_kwargs())]):
     print(f"p = {value}")
-  assert "TYPERCONF_TEST_A, TYPERCONF_TEST_B" in \
-    words(runner.invoke(cli, ["--help"]).output)
+  assert "TYPERCONF_TEST_A or TYPERCONF_TEST_B, else p in the config file, " \
+         "else d" in words(runner.invoke(cli, ["--help"]).output)
   monkeypatch.setenv("TYPERCONF_TEST_B", "b")
+  assert runner.invoke(cli, []).output == "p = b\n"
+  monkeypatch.setenv("TYPERCONF_TEST_A", " ")
   assert runner.invoke(cli, []).output == "p = b\n"
   monkeypatch.setenv("TYPERCONF_TEST_A", "a")
   assert runner.invoke(cli, []).output == "p = a\n"
+  p.override("o", "--all-p")
+  assert runner.invoke(cli, []).output == "p = o\n"
+  p.override(None)
 @
 
-The help says what the default is when it is a constant, and leaves the 
-variable out for Typer, which shows it by itself; a [[%]] in the help reaches 
-the user as it is.
+The errors name where the value came from: the variable, or the option.
+A value on the command line that the type says is no value leaves the 
+option to the setting.
+<<test functions>>=
+def test_setting_option_typer_errors(isolated_conf_file, monkeypatch):
+  monkeypatch.setenv("TYPERCONF_TEST_N", "x")
+  n = Settings().setting("n", env="TYPERCONF_TEST_N", type=int)
+  def no_spaces(value):
+    if " " in value:
+      raise ValueError("must have no spaces")
+  q = Settings().setting("q", validate=no_spaces, default="dflt",
+                         type=lambda value: value.strip() or None)
+  cli = typer.Typer()
+  @cli.command()
+  def show(n_value: Annotated[int, typer.Option("--n", **n.opt_kwargs())],
+           q_value: Annotated[str, typer.Option("--q", **q.opt_kwargs())]):
+    print(f"q = {q_value}")
+  result = runner.invoke(cli, [])
+  assert result.exit_code == 2
+  assert 'TYPERCONF_TEST_N must be an integer, not "x"' in words(result.stderr)
+  monkeypatch.setenv("TYPERCONF_TEST_N", "1")
+  result = runner.invoke(cli, ["--q", "a b"])
+  assert result.exit_code == 2
+  assert "--q: must have no spaces" in words(result.stderr)
+  assert runner.invoke(cli, ["--q", " "]).output == "q = dflt\n"
+@
+
+The help says what the default is when it is a constant, and names the 
+variable for Typer too, since Typer no longer reads it; a [[%]] in the help 
+reaches the user as it is.
 <<test functions>>=
 def test_setting_fallback_text():
   n = Settings().setting("n", env="N_ENV", type=int, default=7)
   assert n.fallback_text() == "N_ENV, else n in the config file, else 7"
-  assert n.opt_kwargs()["show_default"] == "n in the config file, else 7"
+  assert n.opt_kwargs()["show_default"] == \
+    "N_ENV, else n in the config file, else 7"
+  assert "envvar" not in n.opt_kwargs()
   assert Settings().setting("m").fallback_text() == "m in the config file"
 
   share = Settings().setting("share", type=float, help="share in %")
@@ -3570,6 +3753,9 @@ We store the converted value, so [[max_read -s 5]] stores the number
 typed (\cref{ConfigCmd}).
 A refusal is one line, with exit status~1, like the other errors of the 
 command (\cref{ConfigCmdErrors}).
+A value that the setting's type says is no value, a blank one say, would 
+store nothing, and storing [[None]] removes the entry, which is what 
+[[--unset]] is for; so we refuse it and say so.
 Several values make a list, which no setting's type accepts, so they are 
 refused by the conversion too.
 
@@ -3594,55 +3780,10 @@ if declared:
     values = declared.parse(values, path, conf)
   except SettingError as err:
     config_error(err)
+  if values is None:
+    config_error(f"{path} cannot be set to no value; --unset removes it")
 elif strict:
   config_error(unknown_setting_message(path, declared_settings()))
-@
-
-A program may keep credentials out of its config file, as scholar keeps 
-its API keys in the environment.
-With the policy on, a path that no declaration covers and whose name looks 
-like a credential is refused when set and hidden when shown, by plain 
-[[config]] and with a path alike; a declared setting is the program's own 
-and keeps its declaration.
-The policy is off unless the program turns it on.
-<<test functions>>=
-def test_config_cmd_protects_credentials(isolated_conf_file, capsys):
-  content = json.dumps({"scopus": {"api_key": "DUMMYSECRET", "view": "auto"},
-                        "tui": {"keys": {"keep": "s"}}})
-  assert not Settings().protects("api_key")
-  for run in config_cmd_runners(capsys, out=True):
-    isolated_conf_file.write_text(content)
-    setting_family("tui.keys")
-    setting("db.password", redact=lambda value: "***")
-    protect_credentials()
-    hidden = "(hidden: it looks like a credential)"
-    assert run([]) == (0, f"scopus.api_key = {hidden}\n"
-                          f"scopus.view = auto\n"
-                          f"tui.keys.keep = s\n", "")
-    assert run(["scopus.api_key"]) == (0, f"scopus.api_key = {hidden}\n", "")
-    assert run(["s2_api_key", "-s", "x"]) == \
-      (1, "", "config: s2_api_key looks like a credential, so it is not kept "
-              "in the config file; set it in the environment instead\n")
-    assert isolated_conf_file.read_text() == content
-    assert run(["db.password", "-s", "pw"]) == (0, "", "")
-    assert run(["db.password"]) == (0, "db.password = ***\n", "")
-    assert run(["scopus.api_key", "-u"]) == (0, "", "")
-@
-
-A program can say why in its own words, hide with its own text and decide 
-itself which names are credentials.
-<<test functions>>=
-def test_config_cmd_own_credential_policy(isolated_conf_file, capsys):
-  own = Settings()
-  own.protect_credentials(refusal="{name!r}: use the environment",
-                          hidden="(secret)",
-                          match=lambda name: name.endswith("pin"))
-  for run in config_cmd_runners(capsys, out=True, settings=own):
-    isolated_conf_file.write_text(json.dumps({"card": {"pin": "1234"},
-                                              "api_key": "k"}))
-    assert run([]) == (0, "card.pin = (secret)\napi_key = k\n", "")
-    assert run(["bank.pin", "-s", "1"]) == \
-      (1, "", "config: 'bank.pin': use the environment\n")
 @
 
 A path above declared settings, say [[tui]] above [[tui.keys.<id>]], holds 
@@ -3679,12 +3820,15 @@ def unknown_setting_message(path: str, registry: "Settings") -> str:
 @
 
 A value stored in the file has no effect while the setting's environment 
-variable is set, which a user would otherwise discover only by surprise.
+variable is set, or while the program overrides it with an option given 
+before the command, which a user would otherwise discover only by surprise.
 So after storing it, we say so, on stderr, since it is a remark and not 
 the result.
 <<note an environment variable that wins over the file>>=
-if declared and declared.env_set():
-  print(f"config: note: {declared.env_set()} is set, "
+winner = declared.source_over_file() if declared else None
+if winner:
+  given = "is set" if winner.kind == "env" else "is given"
+  print(f"config: note: {winner.where} {given}, "
         f"and wins over {path} in the file", file=sys.stderr)
 @
 
@@ -3749,6 +3893,8 @@ def test_config_cmd_several_env_and_override(isolated_conf_file, monkeypatch,
     assert run(["p", "-s", "x"]) == (0, "", "config: note: TYPERCONF_TEST_B "
                                             "is set, and wins over p in the file\n")
     monkeypatch.delenv("TYPERCONF_TEST_B")
+    assert run(["q", "-s", "x"]) == (0, "", "config: note: --q is given, "
+                                            "and wins over q in the file\n")
 @
 
 A setting whose type is a function stores what the function returns, so the 
@@ -3767,6 +3913,9 @@ def test_config_cmd_type_function(isolated_conf_file, capsys):
     assert json.loads(isolated_conf_file.read_text()) == {"tui": {"k": "a,b"}}
     assert run(["tui.k", "-s", " "]) == \
       (1, 'config: tui.k: must be keys such as "s" or "s,x"\n')
+    setting("blank", type=lambda value: value.strip() or None)
+    assert run(["blank", "-s", " "]) == \
+      (1, "config: blank cannot be set to no value; --unset removes it\n")
 @
 
 The check of a family member compares it with the other members in the 
@@ -4206,13 +4355,17 @@ def complete_command_path(initial_path: str, conf_path: str = None,
 
 After the paths in the file come the declared settings that the file lacks, 
 since a user who completes a path is often looking for a setting to set.
-For a family we offer the members the program knows of, or, if it knows of 
-none, the prefix, which shows the user where the members go.
+For a family we offer the prefix, which shows the user where the members 
+go, and once the user has typed it, the members the program knows of.
+Asking for the members only then matters, since the program's functions 
+that know them may be expensive, as scholar's imports its TUI, and the 
+shell completes on every TAB.
 <<add the declared names that start with [[initial_path]] to [[paths]]>>=
 for item in settings or []:
   if isinstance(item, SettingFamily):
-    names = [f"{item.name}.{member}" for member in item.known_members()]
-    names = names or [f"{item.name}."]
+    names = [f"{item.name}."]
+    if initial_path.startswith(f"{item.name}."):
+      names = [f"{item.name}.{member}" for member in item.known_members()]
   else:
     names = [item.name]
   paths += [name for name in names
@@ -4269,7 +4422,8 @@ def test_completion_of_declared_settings(isolated_conf_file):
   setting("editor")
   setting_family("tui.keys", names=lambda: ["keep"])
   assert completions(cli, "e") == ["email", "extra", "editor"]
-  assert completions(cli, "tui") == ["tui.keys.keep"]
+  assert completions(cli, "tui") == ["tui.keys."]
+  assert completions(cli, "tui.keys.") == ["tui.keys.keep"]
 
 def test_completion_of_unreadable_file(isolated_conf_file):
   isolated_conf_file.write_text("not JSON")
@@ -4307,8 +4461,11 @@ def test_completion_with_help(isolated_conf_file):
                  member_help={"keep": "keep the paper"},
                  help="keys of the TUI")
   setting_family("todo.worker", help="workers of todo")
+  calls = []
+  setting_family("ui.keys", names=lambda: calls.append("called") or ["k"])
   assert completion_items(cli, "e") == \
     [("email", "contact address"), ("extra", None)]
+  assert calls == []
   assert completion_items(cli, "tui.keys.") == \
     [("tui.keys.quit", "keys of the TUI"), ("tui.keys.keep", "keep the paper")]
   assert completion_items(cli, "todo") == \
@@ -4389,6 +4546,56 @@ A leaf that the registry's credential policy covers is hidden
 declared = settings.find(path) if settings else None
 if declared and declared.redact:
   conf = redacted(declared, conf)
-elif settings and settings.protects(path):
+elif settings and settings.hides(path, conf):
   conf = settings.credential_hidden
+@
+
+A program may keep credentials out of its config file, as scholar keeps 
+its API keys in the environment.
+With the policy on, a path that no declaration covers and whose name looks 
+like a credential is refused when set and hidden when shown, by plain 
+[[config]] and with a path alike, also inside a list; a declared setting is 
+the program's own and keeps its declaration, and so does the prefix of a 
+declared family, such as [[tui.keys]].
+The policy is off unless the program turns it on.
+<<test functions>>=
+def test_config_cmd_protects_credentials(isolated_conf_file, capsys):
+  content = json.dumps({"scopus": {"api_key": "DUMMYSECRET", "view": "auto"},
+                        "accounts": [{"user": "u", "password": "SECRETPW"}],
+                        "tui": {"keys": "plain"}})
+  assert not Settings().protects("api_key")
+  for run in config_cmd_runners(capsys, out=True):
+    isolated_conf_file.write_text(content)
+    setting_family("tui.keys")
+    setting("db.password", redact=lambda value: "***")
+    protect_credentials()
+    hidden = "(hidden: it looks like a credential)"
+    assert run([]) == (0, f"scopus.api_key = {hidden}\n"
+                          f"scopus.view = auto\n"
+                          f"accounts = {hidden}\n"
+                          f"tui.keys = plain\n", "")
+    assert run(["scopus.api_key"]) == (0, f"scopus.api_key = {hidden}\n", "")
+    assert run(["s2_api_key", "-s", "x"]) == \
+      (1, "", "config: s2_api_key looks like a credential, so it is not kept "
+              "in the config file; set it in the environment instead\n")
+    assert isolated_conf_file.read_text() == content
+    assert run(["db.password", "-s", "pw"]) == (0, "", "")
+    assert run(["db.password"]) == (0, "db.password = ***\n", "")
+    assert run(["scopus.api_key", "-u"]) == (0, "", "")
+@
+
+A program can say why in its own words, hide with its own text and decide 
+itself which names are credentials.
+<<test functions>>=
+def test_config_cmd_own_credential_policy(isolated_conf_file, capsys):
+  own = Settings()
+  own.protect_credentials(refusal="{name!r}: use the environment",
+                          hidden="(secret)",
+                          match=lambda name: name.endswith("pin"))
+  for run in config_cmd_runners(capsys, out=True, settings=own):
+    isolated_conf_file.write_text(json.dumps({"card": {"pin": "1234"},
+                                              "api_key": "k"}))
+    assert run([]) == (0, "card.pin = (secret)\napi_key = k\n", "")
+    assert run(["bank.pin", "-s", "1"]) == \
+      (1, "", "config: 'bank.pin': use the environment\n")
 @

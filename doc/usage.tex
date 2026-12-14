@@ -155,6 +155,9 @@ The type is one of \verb|str| (the default), \verb|int|, \verb|float| and
 program's, such as \verb|key_list| above, which gets the value as the source 
 holds it, text or a JSON value, and returns the value to use, which JSON 
 must be able to store.
+The function must accept the values it returns, since the file holds them 
+and they are read through it again; it may return \verb|None| to say that a 
+value, a blank one say, is no value, and then the next source is asked.
 A default can be a function, which is called only when no other source has 
 a value, and so can a help text.
 With several environment variables, the first that is set wins.
@@ -173,7 +176,10 @@ through the setting, overrides it until it is cleared:
 \begin{minted}{python}
 @cli.callback()
 def main(proxy: Annotated[Optional[str], typer.Option()] = None):
-  PROXY.override(proxy, "--proxy")      # None clears the override
+  try:
+    PROXY.override(proxy, "--proxy")    # None clears the override
+  except config.SettingError as err:
+    raise typer.BadParameter(str(err))
 \end{minted}
 Then \verb|PROXY.get_with_source()| gives the value and the source 
 \verb|--proxy|.
@@ -199,7 +205,8 @@ tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
     leave the text interface
 \end{minted}
 Completing a path offers the declared settings with what they mean, which 
-shells such as \verb|zsh| show next to them.
+shells such as \verb|zsh| show next to them; a family is offered as its 
+prefix, \verb|tui.keys.|, and its members once the prefix is typed.
 A value set with \verb|--set| for a declared setting is converted and 
 checked before anything is written, and stored as its type: 
 \verb|config max_read -s 5| stores the number 5.
@@ -213,7 +220,7 @@ after \verb|config.protect_credentials()|, a path that no setting declares
 and whose name looks like a credential (\verb|scopus.api_key|, 
 \verb|token|, \verb|dbpassword|, but not \verb|monkey|) is refused by 
 \verb|--set|, with advice to use the environment, and hidden when the 
-config is shown.
+config is shown, as is a list that holds such a name.
 Its arguments give the program's own refusal, hidden text and rule.
 The command uses the settings declared when it runs, so modules can declare 
 theirs after the command is added; \verb|settings=| gives it a registry of 

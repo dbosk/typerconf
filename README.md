@@ -162,7 +162,10 @@ The type is one of `str` (the default), `int`, `float` and `bool` (which
 accepts `on`/`off`, `yes`/`no`, `true`/`false` and `1`/`0`), or a
 function of the program's, such as `key_list` above, which gets the
 value as the source holds it, text or a JSON value, and returns the
-value to use, which JSON must be able to store. A default can be a
+value to use, which JSON must be able to store. The function must accept
+the values it returns, since the file holds them and they are read
+through it again; it may return `None` to say that a value, a blank one
+say, is no value, and then the next source is asked. A default can be a
 function, which is called only when no other source has a value, and so
 can a help text. With several environment variables, the first that is
 set wins. A family's `defaults` and `member_help` map its members to
@@ -180,7 +183,10 @@ through the setting, overrides it until it is cleared:
 ``` python
 @cli.callback()
 def main(proxy: Annotated[Optional[str], typer.Option()] = None):
-  PROXY.override(proxy, "--proxy")      # None clears the override
+  try:
+    PROXY.override(proxy, "--proxy")    # None clears the override
+  except config.SettingError as err:
+    raise typer.BadParameter(str(err))
 ```
 
 Then `PROXY.get_with_source()` gives the value and the source `--proxy`.
@@ -208,25 +214,26 @@ tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
 ```
 
 Completing a path offers the declared settings with what they mean,
-which shells such as `zsh` show next to them. A value set with `--set`
-for a declared setting is converted and checked before anything is
-written, and stored as its type: `config max_read -s 5` stores the
-number 5. Paths that are not declared still store strings. With
-`config.add_config_cmd(cli, strict=True)`, the command also refuses to
-set a path that is not declared, and suggests the closest declared
+which shells such as `zsh` show next to them; a family is offered as its
+prefix, `tui.keys.`, and its members once the prefix is typed. A value
+set with `--set` for a declared setting is converted and checked before
+anything is written, and stored as its type: `config max_read -s 5`
+stores the number 5. Paths that are not declared still store strings.
+With `config.add_config_cmd(cli, strict=True)`, the command also refuses
+to set a path that is not declared, and suggests the closest declared
 names; leave it off when the config also holds values the program does
 not read. A program can also keep credentials out of the file: after
 `config.protect_credentials()`, a path that no setting declares and
 whose name looks like a credential (`scopus.api_key`, `token`,
 `dbpassword`, but not `monkey`) is refused by `--set`, with advice to
-use the environment, and hidden when the config is shown. Its arguments
-give the program's own refusal, hidden text and rule. The command uses
-the settings declared when it runs, so modules can declare theirs after
-the command is added; `settings=` gives it a registry of its own
-(`config.Settings()`). The settings read the default config file (see
-above), so a program whose settings are in another file chooses it with
-`config.set_conf_file`: the `conf_path` of `add_config_cmd` changes only
-the file of the command.
+use the environment, and hidden when the config is shown, as is a list
+that holds such a name. Its arguments give the program's own refusal,
+hidden text and rule. The command uses the settings declared when it
+runs, so modules can declare theirs after the command is added;
+`settings=` gives it a registry of its own (`config.Settings()`). The
+settings read the default config file (see above), so a program whose
+settings are in another file chooses it with `config.set_conf_file`: the
+`conf_path` of `add_config_cmd` changes only the file of the command.
 
 A command-line option can fall back to a setting, so its help text,
 environment variable and default are written once. With `typer`, the
