@@ -1,7 +1,7 @@
 \section{Code outline}\label{configmodule}
 
 The base structure is standard.
-<<init.py>>=
+<<[[__init__.py]]>>=
 """The typerconf module and config subcommand"""
 
 import platformdirs
@@ -91,7 +91,7 @@ cli()
 We also want to test all functions we provide in this module.
 These test functions are all prepended [[test_]] to the function name.
 We will run them using [[pytest]].
-<<test init.py>>=
+<<test [[__init__.py]]>>=
 import argparse
 import sys
 sys.argv[0] = "typerconf"
