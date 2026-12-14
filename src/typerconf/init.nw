@@ -1367,6 +1367,8 @@ simply print the value at the end of the path.
 If we get a value through [[--set]], we'll update the value at the end of the 
 path (or create it if it doesn't exist).
 This corresponds to how the [[.set]] method of [[Config]] works.
+With [[--unset]] we remove the entry at the path instead 
+(\cref{ConfigUnset}).
 
 We'll start with the Typer version.
 <<helper functions>>=
@@ -1432,14 +1434,18 @@ Now we can construct the function that will do the actual work.
 <<argument definitions for [[config_cmd]]>>
 
 def config_cmd(path: Annotated[str, path_arg] = "",
-               values: Annotated[typing.List[str], value_arg] = []):
+               values: Annotated[typing.List[str], value_arg] = [],
+               unset: Annotated[bool, unset_opt] = False):
   """
   <<[[config]] command doc>>
   """
+  if unset:
+    <<refuse an [[unset]] without a path or with [[values]]>>
   <<load [[conf]] or exit with an error>>
-  if values:
+  if unset:
+    <<remove the entry at [[path]] or exit with an error>>
+  elif values:
     <<change [[values]] to non-list if one-element list>>
-    <<if [[values]] is empty string, replace it with [[None]]>>
     <<set [[values]] at [[path]] or exit with an error>>
   else:
     <<print the config at [[path]] or exit with an error>>
@@ -1470,7 +1476,8 @@ def config_error(message: str):
   sys.exit(1)
 @
 
-There are three places where the command can fail.
+There are three places where the command can fail; removing an entry has 
+its own refusals (\cref{ConfigUnset}).
 Reading the file fails when it is not valid JSON, when part of its path is a 
 file, or when we may not read it.
 The messages of those exceptions already name the file.
@@ -1587,11 +1594,142 @@ if len(values) == 1:
   values = values[0]
 @
 
-Additionally, if that one element is an empty string, we replace it with 
-[[None]] to trigger a delete.
-<<if [[values]] is empty string, replace it with [[None]]>>=
-if values == "":
-  values = None
+\subsubsection{Removing an entry}\label{ConfigUnset}
+
+Up to version~2, an empty value removed the entry: [[-s ""]] meant
+\enquote{unset}.
+That made the empty string the one value that could not be stored, and it
+made a removal look like an assignment, so that a script passing an empty
+variable deleted a setting without meaning to.
+Since version~3, removing has its own option, [[--unset]] (as in
+[[git config --unset]]), and [[-s ""]] stores the empty string like any
+other value.
+
+The removal itself is [[.set]] with [[None]], which deletes the entry under
+the same lock and write back as any other change (\cref{writeback}).
+[[.set]] does nothing for an entry that does not exist, so we look the path
+up first and report a missing key the way reading does.
+Writing back can fail in the same ways as for setting a value, so we handle
+those errors the same way.
+The parent stays, even when the entry was its last: [[a.b --unset]] on 
+[[{"a": {"b": 1}}]] leaves [[{"a": {}}]], so a removal never changes more 
+than the one entry the user named.
+The removal shares the limit of write back with other processes 
+(\cref{writeback}): a process that read the file before we removed the 
+entry, and sets another value afterwards, merges its own copy back in and 
+the entry returns.
+<<remove the entry at [[path]] or exit with an error>>=
+try:
+  conf.get(path)
+except KeyError:
+  config_error(f"no such key: {path}")
+try:
+  conf.set(path, None)
+except KeyError as err:
+  config_error(f"cannot unset {path}: {err.args[0]}")
+except OSError as err:
+  config_error(f"cannot unset {path}: {err}")
+@
+
+Let's verify both commands: [[--unset]] removes the entry, keeping its
+siblings, and [[-s ""]] stores an empty string.
+<<test functions>>=
+def test_config_cmd_unset(isolated_conf_file, capsys):
+  for run in config_cmd_runners(capsys):
+    isolated_conf_file.write_text(json.dumps({"a": {"b": "1", "c": "2"}}))
+
+    assert run(["a.b", "--unset"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == {"a": {"c": "2"}}
+
+    assert run(["a.c", "-s", ""]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == {"a": {"c": ""}}
+
+    assert run(["a.c", "-u"]) == (0, "")
+    assert json.loads(isolated_conf_file.read_text()) == {"a": {}}
+@
+
+The test runs every case through both commands, so we need one way to run
+either and see its exit status and its stderr.
+<<test functions>>=
+def config_cmd_runners(capsys):
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  parser = argparse.ArgumentParser()
+  add_config_cmd(parser.add_subparsers())
+
+  def run_typer(argv):
+    result = runner.invoke(cli, argv)
+    return result.exit_code, result.stderr
+
+  def run_argparse(argv):
+    args = parser.parse_args(["config", *argv])
+    capsys.readouterr()
+    try:
+      args.func(args)
+    except SystemExit as exit_info:
+      return exit_info.code, capsys.readouterr().err
+    return 0, capsys.readouterr().err
+
+  return [run_typer, run_argparse]
+@
+
+There are three ways to ask for a removal that we refuse, in one line with
+exit status~1, before anything is written.
+Without a path, [[--unset]] would remove the whole config, which is never
+what a mistyped command means.
+Together with [[--set]] it is a contradiction.
+And a key that does not exist is an error, as it is when reading
+(\cref{ConfigCmdErrors}): a mistyped key would otherwise go unnoticed, while
+the setting the user meant stays in place.
+The first two depend only on the arguments, so we refuse them before reading
+the file: a broken file should not hide a mistake in the command.
+<<refuse an [[unset]] without a path or with [[values]]>>=
+if not path:
+  config_error("--unset needs a path")
+if values:
+  config_error("--unset and --set exclude each other")
+@
+
+<<test functions>>=
+def test_config_cmd_unset_refusals(isolated_conf_file, capsys):
+  content = '{"a":{"b":"1"}}'
+  refusals = {
+    ("--unset",): "config: --unset needs a path\n",
+    ("a.b", "-u", "-s", "x"): "config: --unset and --set exclude each other\n",
+    ("a.nope", "-u"): "config: no such key: a.nope\n",
+  }
+  for run in config_cmd_runners(capsys):
+    for argv, message in refusals.items():
+      isolated_conf_file.write_text(content)
+      assert run(list(argv)) == (1, message)
+      assert isolated_conf_file.read_text() == content
+
+    isolated_conf_file.write_text("not JSON")
+    assert run(["--unset"]) == (1, "config: --unset needs a path\n")
+    assert isolated_conf_file.read_text() == "not JSON"
+@
+
+The file content is deliberately not in the form that [[.write_config]] 
+produces, so that a refusal that wrote the file back would show, even though 
+the data would be the same.
+
+When the file cannot be written, the removal fails like any other change 
+(\cref{ConfigCmdErrors}): one line naming the file, and the file unchanged.
+<<test functions>>=
+def test_config_cmd_unset_unwritable(tmp_path):
+  read_only = tmp_path / "read-only"
+  read_only.mkdir()
+  conf_file = read_only / "config.json"
+  conf_file.write_text('{"a":{"b":"1"}}')
+  read_only.chmod(0o555)
+  try:
+    result = runner.invoke(typer_config_cli(conf_file), ["a.b", "--unset"])
+  finally:
+    read_only.chmod(0o755)
+  assert result.exit_code == 1
+  assert result.stderr.startswith("config: cannot unset a.b: ")
+  assert "Permission denied" in result.stderr
+  assert conf_file.read_text() == '{"a":{"b":"1"}}'
 @
 
 Now we want to use this function as the command for the [[config]] subcommand.
@@ -1648,7 +1786,15 @@ value_arg = typer.Option("-s", "--set",
 <<[[config]] value arg doc>>=
 "Values to store, as strings. "
 "More than one value makes a list. "
-"An empty string removes the entry."
+"Use --unset to remove the entry."
+@
+
+Removing an entry is a flag of its own (\cref{ConfigUnset}).
+<<argument definitions for [[config_cmd]]>>=
+unset_opt = typer.Option("-u", "--unset",
+                         help=<<[[config]] unset arg doc>>)
+<<[[config]] unset arg doc>>=
+"Remove the entry at the path."
 @ This completes what we must do for Typer.
 
 We also want to add the arguments to the subparser.
@@ -1661,8 +1807,28 @@ config_parser.add_argument("path",
 config_parser.add_argument("-s", "--set",
                             help=<<[[config]] value arg doc>>,
                             type=str,
-                            nargs="*",
+                            nargs="+",
                             default=[])
+config_parser.add_argument("-u", "--unset",
+                            help=<<[[config]] unset arg doc>>,
+                            action="store_true")
+@
+
+[[-s]] takes at least one value, as under Typer.
+With [[nargs="*"]] a bare [[-s]] gave an empty list, which is also what we 
+get without [[-s]], so [[-u -s]] went through as a removal instead of being 
+refused as a contradiction (\cref{ConfigUnset}).
+Now [[argparse]] refuses the bare [[-s]] as a usage error, with exit 
+status~2, like Typer does.
+<<test functions>>=
+def test_argparse_set_needs_a_value(capsys):
+  parser = argparse.ArgumentParser()
+  add_config_argparse(parser.add_subparsers())
+  for argv in [["a.b", "-u", "-s"], ["a.b", "-s", "-u"], ["a.b", "-s"]]:
+    with pytest.raises(SystemExit) as exit_info:
+      parser.parse_args(["config", *argv])
+    assert exit_info.value.code == 2
+  assert parser.parse_args(["config", "a.b", "-s", ""]).set == [""]
 @
 
 Now all we need to do is to provide a function that will call the 
@@ -1675,7 +1841,7 @@ def config_argparse(args: argparse.Namespace):
   Calls the config command with the args from the command line.
   `args` is what the [[parser.parse_args()]] function returns.
   """
-  config_cmd(args.path, args.set)
+  config_cmd(args.path, args.set, args.unset)
 @
 
 \subsection{Testing the config command}
@@ -1763,7 +1929,7 @@ assert "courses.datintro22.url = https://..." in result.stdout
 
 # clear config
 result = runner.invoke(cli,
-                       ["courses", "--set", ""])
+                       ["courses", "--unset"])
 assert result.exit_code == 0
 
 # check that it's cleared
@@ -1801,7 +1967,7 @@ def test_short_paths():
   assert "contact = me" in result.stdout
 
   result = runner.invoke(cli,
-                        ["contact", "--set", ""])
+                        ["contact", "--unset"])
   assert result.exit_code == 0
 
   result = runner.invoke(cli, ["contact"])

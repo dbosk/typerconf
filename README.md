@@ -43,9 +43,17 @@ will set the configuration value at the path, whereas
 ```
 
 will return it. The values given to `--set` are stored as strings; more
-than one value (`-s a -s b`) makes a list, and an empty string removes
-the entry. A key that doesn't exist gives a one-line error and exit
-status 1.
+than one value (`-s a -s b`) makes a list. To remove the entry, use
+`--unset` (`-u`):
+
+``` bash
+  nytid config courses.datintro22.schedule.url --unset
+```
+
+Up to version 2 an empty string removed the entry; now `-s ""` stores
+the empty string. The command refuses `--unset` without a path, since
+that would remove the whole configuration, and together with `--set`. A
+key that doesn't exist gives a one-line error and exit status 1.
 
 We can do this with both `typer` (and `click`) and `argparse`. With
 `typer`:
