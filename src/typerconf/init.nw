@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import typer
@@ -2380,6 +2381,93 @@ def import_pending(self):
         "the settings of %s are left out: %s", module, err)
 @
 
+A program may keep credentials out of its config file, as scholar keeps its 
+API keys in the environment, for reasons a config file has: it is meant to 
+be kept, copied to other machines and into repositories, where its mode 
+does not follow it, and it is meant to be shown, and a user may paste the 
+listing into a bug report.
+A declared credential is the program's own to handle, by its redaction or, 
+as a secret, in the keyring; but a user may also set a credential that the 
+program never declared, under a name of their own, or write one into the 
+file by hand.
+So the registry can protect the paths that no declaration covers and whose 
+names look like credentials: the [[config]] command refuses to set them, 
+saying where they go instead, and hides their values when it shows the 
+config (\cref{ConfigSettings}).
+It is a policy, and off unless the program turns it on: a program may store 
+such paths on purpose, as kthutils did before version~3 could keep them in 
+the keyring.
+<<[[Settings]] methods>>=
+def protect_credentials(self, refusal: str = None,
+                        hidden: str = "(hidden: it looks like a credential)",
+                        match: typing.Callable = None):
+  """
+  Makes the config command refuse to set a path that no setting in this 
+  registry declares and that `match` (by default `is_credential_name`) 
+  says is a credential, with `refusal` formatted with `name`, and hide its 
+  value with `hidden` when it shows the config.
+  """
+  self.credential_refusal = refusal or CREDENTIAL_REFUSAL
+  self.credential_hidden = hidden
+  self.credential_match = match or is_credential_name
+
+def protects(self, path: str) -> bool:
+  """
+  Returns True if the credential policy of the registry covers `path`.
+  """
+  match = getattr(self, "credential_match", None)
+  return bool(match) and self.find(path) is None and match(path)
+<<constants>>=
+CREDENTIAL_REFUSAL = ("{name} looks like a credential, so it is not kept "
+                      "in the config file; set it in the environment instead")
+@
+
+A name counts as a credential when one of its words is [[key]] (or 
+[[keys]]), or is [[apikey]], or ends in [[token]], [[secret]] or 
+[[password]] (or their plurals), so that [[clientsecret]], [[accesstoken]] 
+and [[dbpassword]] count.
+The words are the runs of letters between dots, underscores, hyphens, digits 
+and a change from lower to upper case ([[apiKey]]), so [[scopus.api_key]], 
+[[key2]] and [[s2key]] match.
+[[key]] gets no such suffix rule: [[monkey]], [[turkey]] and [[hockey]] end 
+in it, and [[tokenizer]], [[keyboard]] and [[secretary]] only begin with a 
+credential's letters, so matching substrings would hide and refuse names 
+that are nothing of the kind.
+Hiding too little shows a secret, while hiding too much shows a harmless 
+value less, so the rule errs towards hiding where it can: what it misses is 
+a key compounded in one word with a prefix, such as [[clientkey]].
+The rule is scholar's, which found these cases; a declared setting such as 
+scholar's family [[tui.keys]] is not covered by the policy at all.
+<<constants>>=
+CREDENTIAL_WORDS = re.compile(
+  r"^(?:api)?keys?$|(?:token|secret|password)s?$", re.IGNORECASE)
+WORD_PATTERN = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+")
+<<helper functions>>=
+def is_credential_name(name: str) -> bool:
+  """
+  Returns True if one of the words of `name` is a credential's, such as 
+  `api_key`, `token` or `password`.
+  """
+  return any(CREDENTIAL_WORDS.search(word)
+             for word in WORD_PATTERN.findall(name))
+@
+
+Let's verify the rule on names that are credentials and names that only 
+contain a credential's letters.
+<<test functions>>=
+def test_is_credential_name():
+  for name in ("scopus.api_key", "s2_api_key", "scopus.inst_token",
+               "wos.Secret", "proxy_password", "apiKey", "scopus.apikey",
+               "api-keys", "x.accessToken", "api_key2", "key2", "token1",
+               "scopus.key1", "s2key", "apikeys", "clientsecret",
+               "accesstoken", "authtoken", "insttoken", "dbpassword",
+               "tui.keys_secret", "tui.keys"):
+    assert is_credential_name(name), name
+  for name in ("monkey", "keyboard", "tokenizer", "turkey", "keystone",
+               "secretary", "hockey", "email", "proxy"):
+    assert not is_credential_name(name), name
+@
+
 The default registry and the functions that declare into it are 
 module-level, like [[get]] and [[set]].
 <<helper functions>>=
@@ -2406,6 +2494,13 @@ def declared_in(*modules: str):
   to import when it is first listed or searched.
   """
   settings.declared_in(*modules)
+
+def protect_credentials(**kwargs):
+  """
+  Turns on the credential policy of the default registry `settings`; the 
+  keyword arguments are those of `Settings.protect_credentials`.
+  """
+  settings.protect_credentials(**kwargs)
 @
 
 Let's verify the order and the replacement, and that the module-level 
@@ -3478,8 +3573,13 @@ do not read themselves: nytid's course configs hold whatever a teacher
 wants to keep with a course.
 Strict mode applies only to setting: reading is harmless, and removing an 
 unknown path is how a user cleans up after a mistyped one.
+The same goes for a path that the registry's credential policy covers 
+(\cref{SettingRegistry}), which is refused when set, with the program's 
+words on where it goes instead, and can be removed.
 <<check [[values]] against the setting declared at [[path]]>>=
 declared = declared_settings().find(path)
+if declared_settings().protects(path):
+  config_error(declared_settings().credential_refusal.format(name=path))
 <<refuse to replace declared settings below [[path]] by a value>>
 if declared:
   try:
@@ -3488,6 +3588,53 @@ if declared:
     config_error(err)
 elif strict:
   config_error(unknown_setting_message(path, declared_settings()))
+@
+
+A program may keep credentials out of its config file, as scholar keeps 
+its API keys in the environment.
+With the policy on, a path that no declaration covers and whose name looks 
+like a credential is refused when set and hidden when shown, by plain 
+[[config]] and with a path alike; a declared setting is the program's own 
+and keeps its declaration.
+The policy is off unless the program turns it on.
+<<test functions>>=
+def test_config_cmd_protects_credentials(isolated_conf_file, capsys):
+  content = json.dumps({"scopus": {"api_key": "DUMMYSECRET", "view": "auto"},
+                        "tui": {"keys": {"keep": "s"}}})
+  assert not Settings().protects("api_key")
+  for run in config_cmd_runners(capsys, out=True):
+    isolated_conf_file.write_text(content)
+    setting_family("tui.keys")
+    setting("db.password", redact=lambda value: "***")
+    protect_credentials()
+    hidden = "(hidden: it looks like a credential)"
+    assert run([]) == (0, f"scopus.api_key = {hidden}\n"
+                          f"scopus.view = auto\n"
+                          f"tui.keys.keep = s\n", "")
+    assert run(["scopus.api_key"]) == (0, f"scopus.api_key = {hidden}\n", "")
+    assert run(["s2_api_key", "-s", "x"]) == \
+      (1, "", "config: s2_api_key looks like a credential, so it is not kept "
+              "in the config file; set it in the environment instead\n")
+    assert isolated_conf_file.read_text() == content
+    assert run(["db.password", "-s", "pw"]) == (0, "", "")
+    assert run(["db.password"]) == (0, "db.password = ***\n", "")
+    assert run(["scopus.api_key", "-u"]) == (0, "", "")
+@
+
+A program can say why in its own words, hide with its own text and decide 
+itself which names are credentials.
+<<test functions>>=
+def test_config_cmd_own_credential_policy(isolated_conf_file, capsys):
+  own = Settings()
+  own.protect_credentials(refusal="{name!r}: use the environment",
+                          hidden="(secret)",
+                          match=lambda name: name.endswith("pin"))
+  for run in config_cmd_runners(capsys, out=True, settings=own):
+    isolated_conf_file.write_text(json.dumps({"card": {"pin": "1234"},
+                                              "api_key": "k"}))
+    assert run([]) == (0, "card.pin = (secret)\napi_key = k\n", "")
+    assert run(["bank.pin", "-s", "1"]) == \
+      (1, "", "config: 'bank.pin': use the environment\n")
 @
 
 A path above declared settings, say [[tui]] above [[tui.keys.<id>]], holds 
@@ -4228,8 +4375,12 @@ A leaf that is a declared setting is shown as the setting's declaration
 redacts it, as in the listing of the settings (\cref{ConfigSettings}): 
 [[config]] without a path shows the whole file, and that is as likely to be 
 pasted into a bug report.
+A leaf that the registry's credential policy covers is hidden 
+(\cref{SettingRegistry}).
 <<redact [[conf]] if [[path]] is a setting that says how>>=
 declared = settings.find(path) if settings else None
 if declared and declared.redact:
   conf = redacted(declared, conf)
+elif settings and settings.protects(path):
+  conf = settings.credential_hidden
 @
