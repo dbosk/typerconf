@@ -789,7 +789,48 @@ However, we want to update any existing data, not just replace it.
 This way we can have a basic config and then complement it by reading from a 
 file.
 <<read the data into [[self.__data]]>>=
-self.__data = merge_dictionaries(self.__data, json.load(conf_file))
+self.__data = merge_dictionaries(self.__data, config_data(conf_file))
+@
+
+What the file holds must be a JSON object, a dictionary, for the merge and 
+for the dotted paths, and [[json.load]] does not check that: a file holding 
+a list used to fail in the merge, with an [[AttributeError]] that the 
+config command showed as a traceback.
+So we check it, and say what the file holds instead, in the words of JSON 
+([[null]], not Python's [[NoneType]]).
+[[json.loads]] also fails in more ways than [[JSONDecodeError]]: a number of 
+over 4300 digits is a plain [[ValueError]] (Python's limit on converting 
+digits to an [[int]]), whose message does not name the file, and up to 
+Python~3.13 an array nested a hundred thousand deep exhausts the parser's 
+stack as a [[RecursionError]] (we tried 3.11 to 3.13; 3.14 reads it).
+All of them are a file that could not be decoded, which is a [[ValueError]] 
+that names the file, as before.
+A file that is empty or blank holds no settings: an empty config, as a user 
+who created it with [[touch]] expects, where [[json]] would refuse it.
+<<helper functions>>=
+def config_data(conf_file: typing.IO) -> dict:
+  """
+  Returns the JSON object that the opened `conf_file` holds, or an empty 
+  one if the file is blank. Raises `ValueError`, naming the file, if it is 
+  not JSON or not an object.
+  """
+  name = getattr(conf_file, "name", conf_file)
+  text = conf_file.read()
+  if not text.strip():
+    return {}
+  try:
+    data = json.loads(text)
+  except (ValueError, RecursionError) as err:
+    raise ValueError(f"Config file {name} could not be decoded: {err}") \
+      from None
+  if not isinstance(data, dict):
+    raise ValueError(f"Config file {name} must hold a JSON object, "
+                     f"not {JSON_KINDS.get(type(data), type(data).__name__)}")
+  return data
+<<constants>>=
+JSON_KINDS = {dict: "an object", list: "a list", str: "a string",
+              bool: "true or false", int: "a number", float: "a number",
+              type(None): "null"}
 @
 
 Now, let's turn to that merge.
@@ -889,21 +930,19 @@ Errors:
   yield FileExistsError. We can't recover from this error, as an attempt to 
   write to the file will also fail. We will reraise the exception with a better 
   error message.
-- Finally, the file exists, but it's not proper JSON (JSONDecodeError). This is 
-  also a fatal error, we don't want a subsequent write to overwrite a corrupted 
-  config. We reraise the exception with a better error message.
+- Finally, the file exists, but it's not proper JSON, or not a JSON object. 
+  This is also a fatal error (ValueError), we don't want a subsequent write to 
+  overwrite a corrupted config. A blank file is an empty config.
 <<handle read config file errors>>=
 except FileNotFoundError as err:
   pass
 except NotADirectoryError as err:
   raise NotADirectoryError(f"A part of the path is a file, "
                            f"but used as directory: {err}")
-except json.decoder.JSONDecodeError as err:
-  raise ValueError(f"Config file {conf_file.name} "
-                   f"could not be decoded: {err}")
 @
-(By then [[conf_file]] is the opened file, so it is its [[.name]] that names 
-the file; the config command shows this message to the user.)
+A file that is not JSON is a [[ValueError]] from [[config_data]] below, 
+which names the file, since the config command shows the message to the 
+user.
 
 Now, let's test the read errors.
 <<test functions>>=
@@ -918,18 +957,60 @@ def test_conf_read_errors():
     assert True
 
   try:
-    conf.read_config("/dev/null")
-  except ValueError:
-    assert True
-  else:
-    assert False
-
-  try:
     conf.read_config("/dev/null/config.json")
   except NotADirectoryError:
     assert True
   else:
     assert False
+@
+
+A file that is empty or blank is an empty config, as a user who created it 
+with [[touch]] expects; [[/dev/null]] is one.
+A file that holds JSON but not an object, or JSON that Python's parser 
+gives up on, is refused with a message that names the file, like a file 
+that is not JSON.
+<<test functions>>=
+def test_conf_read_odd_files(tmp_path):
+  conf_file = tmp_path / "config.json"
+  for blank in ["", "  \n"]:
+    conf_file.write_text(blank)
+    conf = Config()
+    conf.read_config(str(conf_file))
+    assert conf.get() == {}
+  conf = Config()
+  conf.read_config("/dev/null")
+  assert conf.get() == {}
+
+  for content, message in [
+      ("[1, 2]", f"Config file {conf_file} must hold a JSON object, "
+                 f"not a list"),
+      ('"text"', f"Config file {conf_file} must hold a JSON object, "
+                 f"not a string"),
+      ("1" * 5000, f"Config file {conf_file} could not be decoded: "),
+      ("[" * 100000, f"Config file {conf_file} could not be decoded: ")]:
+    conf_file.write_text(content)
+    with pytest.raises(ValueError) as error:
+      Config().read_config(str(conf_file))
+    assert str(error.value).startswith(message)
+
+  conf_file.write_text('{"a": ' + "[" * 100000 + "]" * 100000 + "}")
+  if sys.version_info < (3, 14):
+    with pytest.raises(ValueError) as error:
+      Config().read_config(str(conf_file))
+    assert str(error.value).startswith(
+      f"Config file {conf_file} could not be decoded: ")
+  else:
+    Config().read_config(str(conf_file))
+
+def test_config_cmd_odd_files(isolated_conf_file, capsys):
+  for run in config_cmd_runners(capsys):
+    isolated_conf_file.write_text("")
+    assert run([]) == (0, "")
+    isolated_conf_file.write_text("[1, 2]")
+    assert run([]) == (1, f"config: Config file {isolated_conf_file} must "
+                          f"hold a JSON object, not a list\n")
+    assert run(["a", "-s", "x"])[0] == 1
+    assert isolated_conf_file.read_text() == "[1, 2]"
 @
 
 \subsubsection{Writing the config}
@@ -3993,12 +4074,12 @@ def test_config_cmd_set_errors(isolated_conf_file):
   assert result.stderr.startswith("config: cannot set x: ")
   assert "Permission denied" in result.stderr
 
-  isolated_conf_file.write_text("")
+  isolated_conf_file.write_text("not JSON")
   result = runner.invoke(cli, ["x", "--set", "y"])
   assert result.exit_code == 1
   assert result.stderr.startswith(
     f"config: Config file {isolated_conf_file} could not be decoded: ")
-  assert isolated_conf_file.read_text() == ""
+  assert isolated_conf_file.read_text() == "not JSON"
 
 def typer_config_cli(conf_path):
   cli = typer.Typer()
