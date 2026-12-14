@@ -4053,12 +4053,12 @@ def config_cmd(path: Annotated[str, path_arg] = "",
   <<[[config]] command doc>>
   """
   if list_settings:
-    <<refuse [[list_settings]] with a path or a change>>
+    <<refuse [[list_settings]] with a change or a path that declares nothing>>
   if unset:
     <<refuse an [[unset]] without a path or with [[values]]>>
   <<load [[conf]] or exit with an error>>
   if list_settings:
-    print_settings(declared_settings(), conf)
+    print_settings(declared_settings(), conf, path)
   elif unset:
     <<remove the entry at [[path]] or exit with an error>>
   elif values:
@@ -4444,12 +4444,15 @@ def declared_settings():
 [[config --settings]] shows every declared setting, in the order of the 
 declarations: its value and where the value comes from, or where it could 
 come from if it is not set, and then what it means.
+[[config PATH --settings]] shows only those at [[PATH]] or under it, 
+[[config tui.keys --settings]] say, which is what a user who wonders what 
+the keys of a program's TUI are wants, without the rest.
 <<definitions for [[config_cmd]]>>=
 settings_opt = typer.Option("--settings",
                             help=<<[[config]] settings arg doc>>)
 <<[[config]] settings arg doc>>=
-"List the settings the program reads: their values, "
-"where the values come from and what they mean."
+"List the settings the program reads, or those under PATH: their "
+"values, where the values come from and what they mean."
 @
 
 The first line names the file, since that is where the user changes a 
@@ -4457,9 +4460,10 @@ setting; the rest are one or two lines per setting.
 A family shows the members that the program knows of and those that the 
 file holds, followed by the meaning they share.
 <<helper functions>>=
-def print_settings(registry: "Settings", conf: Config):
+def print_settings(registry: "Settings", conf: Config, path: str = ""):
   """
-  Prints the settings declared in `registry`: the value of each, as `conf` 
+  Prints the settings declared in `registry`, or those at or under `path` if 
+  given: the value of each, as `conf` 
   or the setting's environment variable or default gives it, where it comes 
   from, and what the setting means.
   """
@@ -4470,7 +4474,7 @@ def print_settings(registry: "Settings", conf: Config):
   for item in declared:
     if isinstance(item, SettingFamily):
       <<print the members of the family [[item]]>>
-    else:
+    elif is_at_or_under(item.name, path):
       print(setting_line(item, conf))
       if item.help:
         print(f"    {item.help}")
@@ -4561,28 +4565,74 @@ member, and the shared one opens the family instead, on a line of its own,
 so that the two kinds cannot be confused.
 <<print the members of the family [[item]]>>=
 own_help = item.member_help is not None
-if own_help and item.help:
-  print(f"{item.name}.<...>: {item.help}")
-shown = 0
-for name in item.members(conf):
-  member = registry.find(f"{item.name}.{name}")
-  if member.family is item:
+members = [registry.find(f"{item.name}.{name}")
+           for name in item.members(conf)]
+members = [member for member in members
+           if member.family is item and is_at_or_under(member.name, path)]
+if not members:
+  <<find the member to show when no member is to be listed>>
+if members:
+  if own_help and item.help:
+    print(f"{item.name}.<...>: {item.help}")
+  for member in members:
     print(setting_line(member, conf))
-    if own_help and item.help_of(name):
-      print(f"    {item.help_of(name)}")
-    shown += 1
-if not shown:
-  print(setting_line(item["<...>"], conf))
-if item.help and not own_help:
-  print(f"    {item.help}")
+    meaning = item.help_of(member.name[len(item.name) + 1:])
+    if own_help and meaning:
+      print(f"    {meaning}")
+  if item.help and not own_help:
+    print(f"    {item.help}")
 @
 
-The listing is about all settings, so a path or a change with it is a 
-mistake, which we refuse before reading the file.
-<<refuse [[list_settings]] with a path or a change>>=
-if path or values or unset:
-  config_usage_error("--settings lists every setting; "
-               "give it without a path, --set or --unset")
+When no member is to be listed, the family as a whole shows its placeholder, 
+if the listing is of the family or of more.
+A listing of one member that the file does not hold, and that the program 
+does not name, shows that member instead, as it would read now: the user 
+asked for it by name, perhaps to see what it defaults to.
+Whether it belongs to this family or to one nested in it is again for 
+[[find]] to say, so that it is listed once.
+A listing of something else, another part of the file, shows nothing of 
+this family.
+<<find the member to show when no member is to be listed>>=
+if is_at_or_under(item.name, path):
+  members = [item["<...>"]]
+elif is_at_or_under(path, item.name):
+  member = registry.find(path)
+  if member is not None and member.family is item:
+    members = [member]
+@
+
+A name is at a path or under it if it is the path or the path is a prefix of 
+it up to a dot: [[tui.keys]] is under [[tui]], while [[tui.keys]] is not 
+under [[tui.k]], although its text starts with it.
+Every name is under the empty path, the whole file.
+<<helper functions>>=
+def is_at_or_under(name: str, path: str) -> bool:
+  """
+  Returns True if the dotted `name` is `path` or lies under it, as 
+  `tui.keys.quit` lies under `tui`; every name lies under the empty path.
+  """
+  return not path or name == path or name.startswith(f"{path}.")
+
+def declares_at(registry: "Settings", path: str) -> bool:
+  """
+  Returns True if `registry` declares a setting at or under `path`, or a 
+  family that `path` is a member of.
+  """
+  return any(is_at_or_under(item.name, path) or
+             isinstance(item, SettingFamily) and
+             is_at_or_under(path, item.name)
+             for item in registry)
+@
+
+The listing changes nothing, so a change with it is a mistake, and so is a 
+path that declares nothing, a mistyped one say, which would list nothing.
+We refuse both before reading the file, as usage errors.
+<<refuse [[list_settings]] with a change or a path that declares nothing>>=
+if values or unset:
+  config_usage_error("--settings lists settings; "
+                     "give it without --set or --unset")
+if path and not declares_at(declared_settings(), path):
+  config_usage_error(f"no settings are declared at {path}")
 @
 
 Let's verify the listing through both commands, with each form of the 
@@ -4623,9 +4673,47 @@ todo.worker.<...> is not set (todo.worker.<...> in the file)
   for run in runs:
     assert run(["--settings"]) == (0, expected, "")
     assert run(["proxy"]) == (0, "proxy = http://***@host:8080\n", "")
-    assert run(["a", "--settings"]) == \
-      (2, "", "config: --settings lists every setting; "
-              "give it without a path, --set or --unset\n")
+@
+
+With a path, the listing is of the settings declared at that path or under 
+it: one setting, a family, a member of one, or everything under a prefix 
+such as [[tui]].
+A member that the file does not hold and the program does not name is 
+listed too, since the user asked for it by name.
+A path that declares nothing is refused as a usage error, like a change 
+with the listing.
+<<test functions>>=
+def test_config_cmd_lists_settings_at_path(isolated_conf_file, monkeypatch,
+                                           capsys):
+  monkeypatch.delenv("TYPERCONF_TEST_EMAIL", raising=False)
+  isolated_conf_file.write_text(json.dumps({"tui": {"keys": {"keep": "s"}}}))
+  runs = config_cmd_runners(capsys, out=True)
+  setting("email", env="TYPERCONF_TEST_EMAIL", help="contact address")
+  setting("tui.theme", default="dark")
+  setting_family("tui.keys", names=lambda: ["quit"], help="keys of the TUI")
+  head = f"Configuration file: {isolated_conf_file}\n"
+  keep = f"tui.keys.keep = s (from tui.keys.keep in {isolated_conf_file})\n"
+  family = ("tui.keys.quit is not set (tui.keys.quit in the file)\n" +
+            keep + "    keys of the TUI\n")
+  for run in runs:
+    assert run(["email", "--settings"]) == (0, head +
+      "email is not set (TYPERCONF_TEST_EMAIL, or email in the file)\n"
+      "    contact address\n", "")
+    assert run(["tui.keys", "--settings"]) == (0, head + family, "")
+    assert run(["tui", "--settings"]) == \
+      (0, head + "tui.theme = dark (default)\n" + family, "")
+    assert run(["tui.keys.keep", "--settings"]) == \
+      (0, head + keep + "    keys of the TUI\n", "")
+    assert run(["tui.keys.notes", "--settings"]) == (0, head +
+      "tui.keys.notes is not set (tui.keys.notes in the file)\n"
+      "    keys of the TUI\n", "")
+    for path in ["nothing", "email.x", "tui.k"]:
+      assert run([path, "--settings"]) == \
+        (2, "", f"config: no settings are declared at {path}\n")
+    for change in [["-s", "x"], ["-u"]]:
+      assert run(["email", "--settings", *change]) == \
+        (2, "", "config: --settings lists settings; "
+                "give it without --set or --unset\n")
 @
 
 A program can give the command a registry of its own, and then the command 
@@ -4663,6 +4751,12 @@ hr.manager = a (from hr.manager {in_file})
 hr.periods.p1.start = x (from hr.periods.p1.start {in_file})
 hr.secret.pw = *** (from hr.secret.pw {in_file})
 hr.project = 5 (from hr.project {in_file})
+""", "")
+    assert run(["hr.secret.pw", "--settings"]) == (0, f"""Configuration file: {isolated_conf_file}
+hr.secret.pw = *** (from hr.secret.pw {in_file})
+""", "")
+    assert run(["hr.periods", "--settings"]) == (0, f"""Configuration file: {isolated_conf_file}
+hr.periods.p1.start = x (from hr.periods.p1.start {in_file})
 """, "")
 @
 
