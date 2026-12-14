@@ -1078,6 +1078,7 @@ link points to, as [[os.path.realpath]] resolves it.
 If the path exists but is not a regular file, like [[/dev/null]] or a named 
 pipe, we must not replace it at all, so then we write in place as before.
 <<open and write the config file>>=
+refuse_real_config_in_tests(conf_file)
 conf_path = os.path.realpath(conf_file)
 conf_dir = os.path.dirname(conf_path)
 if not os.path.isdir(conf_dir):
@@ -1108,6 +1109,59 @@ except BaseException:
   with contextlib.suppress(FileNotFoundError):
     os.unlink(tmp_path)
   raise
+@
+
+A test that forgets to give the program a config file of its own writes the 
+user's real one: [[typerconf]]'s own tests did, up to version~2, and so 
+may the tests of every program built on it.
+Under [[pytest]], which sets [[PYTEST_CURRENT_TEST]] while a test runs, we 
+therefore refuse to write a file in the platform's directory for user 
+configuration, as [[platformdirs]] gives it now (it follows 
+[[XDG_CONFIG_HOME]], so a test suite that moves that directory may write 
+there).
+We check both the path as given and the file it leads to, since either may 
+be the real one, and we check before the lock file is created too 
+(\cref{writeback}), which would otherwise be left in the real directory.
+A [[RuntimeError]] says it is the test that is wrong, not the file.
+(scholar has guarded its own file the same way.)
+<<helper functions>>=
+def refuse_real_config_in_tests(conf_file: str):
+  """
+  Raises `RuntimeError` if a test run by pytest is about to write
+  `conf_file` in the platform's directory for user configuration.
+  """
+  if "PYTEST_CURRENT_TEST" not in os.environ:
+    return
+  real_dir = os.path.realpath(platformdirs.user_config_dir())
+  for path in [os.path.abspath(conf_file), os.path.realpath(conf_file)]:
+    if os.path.commonpath([path, real_dir]) == real_dir:
+      raise RuntimeError(
+        f"a test would write the real config {path}: give the test a file "
+        f"of its own with {CONF_FILE_ENV} or set_conf_file")
+@
+
+Let's verify that a test cannot write there, whatever way it writes, and 
+that it leaves nothing there, not even a lock.
+<<test functions>>=
+def test_tests_cannot_write_real_config(tmp_path, monkeypatch):
+  real = tmp_path / "real-config-home"
+  monkeypatch.setenv("XDG_CONFIG_HOME", str(real))
+  conf_file = real / "someapp" / "config.json"
+  for write in [lambda: Config({"a": 1}).write_config(str(conf_file)),
+                lambda: Config(conf_file=str(conf_file)).set("a", 1)]:
+    with pytest.raises(RuntimeError) as error:
+      write()
+    assert str(error.value).startswith(
+      f"a test would write the real config {conf_file}: ")
+  assert not real.exists()
+
+  link = tmp_path / "link.json"
+  link.symlink_to(conf_file)
+  with pytest.raises(RuntimeError):
+    Config({"a": 1}).write_config(str(link))
+  monkeypatch.delenv("PYTEST_CURRENT_TEST")
+  Config({"a": 1}).write_config(str(conf_file))
+  assert json.loads(conf_file.read_text()) == {"a": 1}
 @
 
 Let's test this.
@@ -1323,6 +1377,7 @@ def config_file_lock(conf_file: str):
   """
   if os.path.exists(conf_file) and not os.path.isfile(conf_file):
     return contextlib.nullcontext()
+  refuse_real_config_in_tests(conf_file)
   conf_path = os.path.abspath(conf_file)
   os.makedirs(os.path.dirname(conf_path), mode=0o700, exist_ok=True)
   return filelock.FileLock(f"{conf_path}.lock")
