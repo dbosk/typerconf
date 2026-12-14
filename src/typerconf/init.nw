@@ -1411,6 +1411,7 @@ A setting is a path in the config, like any other value, plus what the
 program knows about it.
 The value comes from the first of these sources that has one:
 \begin{enumerate}
+\item an override by the program, if it made one (see [[override]] below);
 \item the environment variable [[env]], if the setting has one;
 \item the config file;
 \item the default.
@@ -1429,7 +1430,8 @@ class Source(typing.NamedTuple):
   """
   Where the value of a setting came from.
 
-  `kind` is "env", "file", "default" or "unset"; `where` describes it for a 
+  `kind` is "override", "env", "file", "default" or "unset"; `where` 
+  describes it for a 
   user, e.g. `SCHOLAR_EMAIL` or `email in ~/.config/scholar/config.json`.
   """
   kind: str
@@ -1465,7 +1467,7 @@ class Setting:
   """
 
   def __init__(self, name: str, *,
-               env: str = None,
+               env: typing.Union[str, typing.Sequence[str]] = None,
                type=str,
                default: typing.Any = None,
                validate: typing.Callable = None,
@@ -1480,17 +1482,20 @@ class Setting:
     check_setting_type(type)
     self.name = name
     self.env = env
+    self.env_names = [env] if isinstance(env, str) else list(env or [])
     self.type = type
     self.validate = validate
     self.redact = redact
     self.__help = help
     self.family = family
+    self.__overrides = family.overrides if family else {}
     <<convert a constant [[default]] to [[type]]>>
     self.default = default
 
   <<[[Setting]] methods>>
 <<[[Setting]] arguments doc>>=
-- `env`, the environment variable whose value wins over the file;
+- `env`, the environment variable whose value wins over the file, or a 
+  list of them, of which the first that is set wins;
 - `type`, the type of the value: `str`, `int`, `float` or `bool`, or a 
   function that gets the value as a source holds it, text or a JSON value, 
   and returns the value to use, raising `ValueError` if it cannot;
@@ -1541,6 +1546,8 @@ def get_with_source(self, conf: "Config" = None) -> typing.Tuple[
   `conf` is the config to read; by default, the default config file at the 
   time of the call. Raises `SettingError` for a value that cannot be used.
   """
+  if self.name in self.__overrides:
+    return self.__overrides[self.name]
   <<return the value of [[self.env]] if it is set>>
   <<return the value in [[conf]] if it has one>>
   <<return the default if there is one>>
@@ -1558,10 +1565,24 @@ def get(self, conf: "Config" = None) -> typing.Any:
 An empty environment variable, or one of only spaces, counts as not set.
 That is the convention of most programs, and it lets a user override a 
 variable set elsewhere with [[SCHOLAR_EMAIL= scholar ...]].
+A setting may have several variables, the program's own before a standard 
+one for instance, and then the first that is set wins, as in Typer, so that 
+the value is the same whichever of the two reads it (\cref{SettingOptions}).
 <<return the value of [[self.env]] if it is set>>=
-if self.env and os.environ.get(self.env, "").strip():
-  source = Source("env", self.env)
-  return self.parse(os.environ[self.env], source.where, conf), source
+env = self.env_set()
+if env:
+  source = Source("env", env)
+  return self.parse(os.environ[env], source.where, conf), source
+<<[[Setting]] methods>>=
+def env_set(self) -> typing.Optional[str]:
+  """
+  Returns the first of the setting's environment variables that is set, 
+  or None if none is.
+  """
+  for name in self.env_names:
+    if os.environ.get(name, "").strip():
+      return name
+  return None
 @
 
 Without a [[conf]] we read the default file now, at the time of the call 
@@ -1619,6 +1640,31 @@ def resolve(self, value: typing.Any, conf: "Config" = None) -> typing.Any:
   if value is not None:
     return value
   return self.get(conf)
+@
+
+Some options are given once for a whole program, such as scholar's 
+[[--proxy]] before the command, and must win wherever the program reads 
+the setting, deep down in a library function too.
+Passing the option's value down to every reader would be clumsy, so the 
+program overrides the setting instead: until it clears the override, the 
+override is the value, and its source is what the program says, the option 
+usually.
+We parse the value when it is given, so that a bad one fails at once and 
+names the option, not later in some reader.
+The overrides of a family's members are kept by the family, since 
+[[family[member]]] makes a new member each time.
+<<[[Setting]] methods>>=
+def override(self, value: typing.Any, where: str = "the program"):
+  """
+  Makes `value` the value of the setting, over every other source, with 
+  `where`, e.g. the option that gave it, as its source; `None` clears the 
+  override. Raises `SettingError` for a value the setting cannot use.
+  """
+  if value is None:
+    self.__overrides.pop(self.name, None)
+  else:
+    self.__overrides[self.name] = (self.parse(value, where),
+                                   Source("override", where))
 @
 
 Parsing turns a value from a source into one of the setting's type, then 
@@ -1785,6 +1831,59 @@ def test_setting_validate(monkeypatch):
   with pytest.raises(SettingError) as error:
     n.get(Config({"n": 2}))
   assert str(error.value) == "TYPERCONF_TEST_N: must be above 0"
+@
+
+A setting may have several variables, a program's own and a standard one, 
+say; the first that is set wins, and the source names it.
+<<test functions>>=
+def test_setting_several_env(monkeypatch):
+  names = ["TYPERCONF_TEST_A", "TYPERCONF_TEST_B"]
+  for name in names:
+    monkeypatch.delenv(name, raising=False)
+  p = Settings().setting("p", env=names)
+  conf = Config({"p": "file"})
+  assert p.get(conf) == "file"
+  monkeypatch.setenv("TYPERCONF_TEST_B", "b")
+  assert p.get_with_source(conf) == ("b", Source("env", "TYPERCONF_TEST_B"))
+  monkeypatch.setenv("TYPERCONF_TEST_A", " ")
+  assert p.get(conf) == "b"
+  monkeypatch.setenv("TYPERCONF_TEST_A", "a")
+  assert p.get_with_source(conf) == ("a", Source("env", "TYPERCONF_TEST_A"))
+  assert p.fallback_text() == \
+    "TYPERCONF_TEST_A or TYPERCONF_TEST_B, else p in the config file"
+@
+
+A program's own option may need to win over every source for the code 
+that reads the setting deep down, such as scholar's [[--proxy]], given once 
+for all its commands.
+The program overrides the setting, and the source says by what; clearing 
+the override restores the order.
+The value is parsed when it is given, so a bad one fails there, naming the 
+option.
+A family keeps the overrides of its members, which it makes anew each time.
+<<test functions>>=
+def test_setting_override(monkeypatch):
+  monkeypatch.setenv("TYPERCONF_TEST_P", "env")
+  def no_spaces(value):
+    if " " in value:
+      raise ValueError("must have no spaces")
+  proxy = Settings().setting("proxy", env="TYPERCONF_TEST_P",
+                             validate=no_spaces)
+  conf = Config({"proxy": "file"})
+  proxy.override("cli", "--proxy")
+  assert proxy.get_with_source(conf) == \
+    ("cli", Source("override", "--proxy"))
+  proxy.override(None)
+  assert proxy.get(conf) == "env"
+  with pytest.raises(SettingError) as error:
+    proxy.override("a b", "--proxy")
+  assert str(error.value) == "--proxy: must have no spaces"
+  assert proxy.get(conf) == "env"
+
+  keys = Settings().setting_family("tui.keys")
+  keys["keep"].override("k", "--keep")
+  assert keys["keep"].get(Config()) == "k"
+  assert keys["quit"].get(Config()) is None
 @
 
 \subsection{Types}\label{SettingTypes}
@@ -2012,6 +2111,7 @@ class SettingFamily:
     self.member_help = member_help
     self.redact = redact
     self.help = help
+    self.overrides = {}
 
   def covers(self, name: str) -> bool:
     """Returns True if `name` is a member of the family."""
@@ -2342,8 +2442,8 @@ def fallback_text(self, with_env: bool = True) -> str:
   line, e.g. `SCHOLAR_MAX_READ, else max_read in the config file, else 7`.
   """
   sources = []
-  if with_env and self.env:
-    sources.append(self.env)
+  if with_env and self.env_names:
+    sources.append(" or ".join(self.env_names))
   sources.append(f"{self.name} in the config file")
   if callable(self.default):
     sources.append("its default")
@@ -2371,8 +2471,8 @@ kwargs = {"help": self.help,
           "default_factory": self.__typer_default,
           "show_default": self.fallback_text(with_env=False),
           "callback": self.__typer_check}
-if self.env:
-  kwargs["envvar"] = self.env
+if self.env_names:
+  kwargs["envvar"] = self.env_names
 return kwargs
 <<[[Setting]] methods>>=
 def __typer_default(self):
@@ -2534,6 +2634,26 @@ def test_setting_option_typer_type_function(isolated_conf_file, monkeypatch):
   assert runner.invoke(cli, ["--m", "cli"]).output == "m = cli!\n"
   monkeypatch.setenv("TYPERCONF_TEST_M", "env")
   assert runner.invoke(cli, []).output == "m = env!\n"
+@
+
+Typer takes several variables too, in the same order, and its help names 
+them all.
+<<test functions>>=
+def test_setting_option_typer_several_env(isolated_conf_file, monkeypatch):
+  names = ["TYPERCONF_TEST_A", "TYPERCONF_TEST_B"]
+  for name in names:
+    monkeypatch.delenv(name, raising=False)
+  p = Settings().setting("p", env=names, default="d")
+  cli = typer.Typer()
+  @cli.command()
+  def show(value: Annotated[str, typer.Option("--p", **p.opt_kwargs())]):
+    print(f"p = {value}")
+  assert "TYPERCONF_TEST_A, TYPERCONF_TEST_B" in \
+    words(runner.invoke(cli, ["--help"]).output)
+  monkeypatch.setenv("TYPERCONF_TEST_B", "b")
+  assert runner.invoke(cli, []).output == "p = b\n"
+  monkeypatch.setenv("TYPERCONF_TEST_A", "a")
+  assert runner.invoke(cli, []).output == "p = a\n"
 @
 
 The help says what the default is when it is a constant, and leaves the 
@@ -3041,8 +3161,8 @@ def setting_line(setting: Setting, conf: Config) -> str:
     return f"{setting.name} cannot be used: {err}"
   if source.kind == "unset":
     places = f"{setting.name} in the file"
-    if setting.env:
-      places = f"{setting.env}, or {places}"
+    if setting.env_names:
+      places = f"{' or '.join(setting.env_names)}, or {places}"
     return f"{setting.name} is not set ({places})"
   shown = shown_value(setting, value)
   if source.kind == "default":
@@ -3319,8 +3439,8 @@ variable is set, which a user would otherwise discover only by surprise.
 So after storing it, we say so, on stderr, since it is a remark and not 
 the result.
 <<note an environment variable that wins over the file>>=
-if declared and declared.env and os.environ.get(declared.env):
-  print(f"config: note: {declared.env} is set, "
+if declared and declared.env_set():
+  print(f"config: note: {declared.env_set()} is set, "
         f"and wins over {path} in the file", file=sys.stderr)
 @
 
@@ -3363,6 +3483,28 @@ def test_config_cmd_checks_declared_values(isolated_conf_file, monkeypatch,
       (0, "config: note: TYPERCONF_TEST_N is set, and wins over n in the "
           "file\n")
     monkeypatch.delenv("TYPERCONF_TEST_N")
+@
+
+With several variables, the listing names them all where the setting could 
+be set, and the note names the one that is set.
+An override shows as its source.
+<<test functions>>=
+def test_config_cmd_several_env_and_override(isolated_conf_file, monkeypatch,
+                                             capsys):
+  names = ["TYPERCONF_TEST_A", "TYPERCONF_TEST_B"]
+  for name in names:
+    monkeypatch.delenv(name, raising=False)
+  for run in config_cmd_runners(capsys, out=True):
+    isolated_conf_file.write_text("{}")
+    p = setting("p", env=names)
+    setting("q").override("over", "--q")
+    assert run(["--settings"])[1].splitlines()[1:] == [
+      "p is not set (TYPERCONF_TEST_A or TYPERCONF_TEST_B, or p in the file)",
+      "q = over (from --q)"]
+    monkeypatch.setenv("TYPERCONF_TEST_B", "b")
+    assert run(["p", "-s", "x"]) == (0, "", "config: note: TYPERCONF_TEST_B "
+                                            "is set, and wins over p in the file\n")
+    monkeypatch.delenv("TYPERCONF_TEST_B")
 @
 
 A setting whose type is a function stores what the function returns, so the 
