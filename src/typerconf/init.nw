@@ -4060,11 +4060,15 @@ def config_cmd(path: Annotated[str, path_arg] = "",
   if list_settings:
     print_settings(declared_settings(), conf, path)
   elif unset:
+    usable = usable_family_members(declared_settings(), conf, path)
     <<remove the entry at [[path]] or exit with an error>>
+    <<warn of the members that the change left unusable>>
   elif values:
     <<change [[values]] to non-list if one-element list>>
     <<check [[values]] against the setting declared at [[path]]>>
+    usable = usable_family_members(declared_settings(), conf, path)
     <<set [[values]] at [[path]] or exit with an error>>
+    <<warn of the members that the change left unusable>>
     <<note an environment variable that wins over the file>>
   else:
     <<print the config at [[path]] or exit with an error>>
@@ -5018,6 +5022,97 @@ def test_config_cmd_family_check_sees_config(isolated_conf_file, capsys):
           "set them one by one\n")
     assert isolated_conf_file.read_text() == content
     assert run(["tui.keys.keep", "-s", "k"]) == (0, "")
+@
+
+A change to one member passes its own check, but may still leave another 
+member that the file holds unusable: here the key to keep must not be the 
+key to quit, which defaults to [[q]], so removing the key to quit, or 
+setting it, may take the key that keep has.
+The change is what the user asked for, so it is made, and the command warns 
+of each member that read before and no longer does, with the reason.
+A member that was unusable already, or a change outside the family, gives 
+no warning.
+<<test functions>>=
+def test_config_cmd_warns_of_members_left_unusable(isolated_conf_file,
+                                                   capsys):
+  def keep_not_quit(name, value, conf):
+    if name.endswith(".keep"):
+      try:
+        quit_key = conf.get("tui.keys.quit")
+      except KeyError:
+        quit_key = "q"
+      if value == quit_key:
+        raise ValueError(f"{value} is the key to quit")
+  def warning(value):
+    return (f"config: warning: tui.keys.keep can no longer be used: "
+            f"tui.keys.keep in {isolated_conf_file}: "
+            f"{value} is the key to quit\n")
+  for run in config_cmd_runners(capsys):
+    setting_family("tui.keys", defaults={"quit": "q"},
+                   validate=keep_not_quit)
+    setting("theme")
+    isolated_conf_file.write_text('{"tui":{"keys":{"quit":"x","keep":"q"}}}')
+    assert run(["tui.keys.quit", "-u"]) == (0, warning("q"))
+    assert json.loads(isolated_conf_file.read_text()) == \
+      {"tui": {"keys": {"keep": "q"}}}
+
+    isolated_conf_file.write_text('{"tui":{"keys":{"keep":"k"}}}')
+    assert run(["tui.keys.quit", "-s", "k"]) == (0, warning("k"))
+    assert json.loads(isolated_conf_file.read_text()) == \
+      {"tui": {"keys": {"keep": "k", "quit": "k"}}}
+
+    assert run(["tui.keys.quit", "-s", "j"]) == (0, "")
+    assert run(["tui.keys.quit", "-s", "k"]) == (0, warning("k"))
+    assert run(["tui.keys.other", "-s", "y"]) == (0, "")
+    assert run(["theme", "-s", "y"]) == (0, "")
+    assert run(["tui.keys.other", "-u"]) == (0, "")
+@
+
+To find those members, the command reads the other members of the family 
+before the change and again after it.
+We read each through its setting, as the program would, so the warning is 
+given exactly when the program would now refuse the member.
+A family's members are few, a dozen keys say, and it is only the change of a 
+member that reads them, so the cost is two readings of a dozen settings in 
+a command that writes a file anyway.
+A member that another declaration describes, a family nested in this one 
+say, is read through that one, as the program would read it.
+The warning is true whenever it is given, since it compares two readings, 
+so we need not leave out the member that was changed: a value that was set 
+passed its check, and one that was removed reads as its default.
+<<helper functions>>=
+def usable_family_members(registry: "Settings", conf: Config,
+                          path: str) -> typing.List[str]:
+  """
+  Returns the names of the members of the family that `path` is a member 
+  of, as declared in `registry`, that read without error from `conf`; none 
+  if `path` is not a member of a family.
+  """
+  declared = registry.find(path) if path else None
+  family = getattr(declared, "family", None)
+  if family is None:
+    return []
+  usable = []
+  for name in family.members(conf):
+    member = registry.find(f"{family.name}.{name}")
+    try:
+      member.get(conf)
+    except SettingError:
+      continue
+    usable.append(member.name)
+  return usable
+@
+
+After the change, a member that read before and is refused now gets a 
+warning on stderr, with the reason the setting gives, as for the other 
+warnings of the command; the change stands.
+<<warn of the members that the change left unusable>>=
+for name in usable:
+  try:
+    declared_settings().find(name).get(conf)
+  except SettingError as err:
+    print(f"config: warning: {name} can no longer be used: {err}",
+          file=sys.stderr)
 @
 
 In strict mode an unknown path is refused, with the closest names, while 
