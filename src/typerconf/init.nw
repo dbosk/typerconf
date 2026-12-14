@@ -1635,10 +1635,12 @@ class Source(typing.NamedTuple):
 
   `kind` is "override", "env", "file", "keyring", "default" or "unset"; 
   `where` describes it for a user, e.g. `SCHOLAR_EMAIL` or 
-  `email in ~/.config/scholar/config.json`.
+  `email in ~/.config/scholar/config.json`; `old_name` is the old name 
+  that the file holds the value under, if the setting was renamed.
   """
   kind: str
   where: str
+  old_name: typing.Optional[str] = None
 
   def __str__(self):
     return self.where
@@ -1694,6 +1696,7 @@ class Setting:
     self.__help = help
     self.family = family
     self.__overrides = family.overrides if family else {}
+    self.renames = []
     <<convert a constant [[default]] to [[type]]>>
     self.default = default
 
@@ -1821,15 +1824,17 @@ if conf is None:
   conf.read_config(conf_file)
 else:
   conf_file = conf.conf_file or "the config"
+stored = self.stored_name(conf)
+old_name = stored if stored != self.name else None
 try:
-  value = conf.get(self.name)
+  value = conf.get(stored)
 except KeyError:
   value = None
 if self.secret and is_keyring_mark(value):
-  source = Source("keyring", f"{self.name} in the keyring")
-  value = keyring_value(read_from_keyring(value, self.name), self.type)
+  source = Source("keyring", f"{stored} in the keyring", old_name)
+  value = keyring_value(read_from_keyring(value, stored), self.type)
 elif value is not None:
-  source = Source("file", f"{self.name} in {conf_file}")
+  source = Source("file", f"{stored} in {conf_file}", old_name)
 if value is not None:
   value = self.parse(value, source.where, conf)
   if value is not None:
@@ -2486,6 +2491,7 @@ class SettingFamily:
     self.secret = secret
     self.help = help
     self.overrides = {}
+    self.renames = []
 
   def covers(self, name: str) -> bool:
     """Returns True if `name` is a member of the family."""
@@ -2562,14 +2568,15 @@ def members(self, conf: "Config" = None) -> typing.List[str]:
     conf = Config()
     conf.read_config(default_conf_file())
   members = self.known_members()
-  try:
-    stored = conf.paths(self.name)
-  except KeyError:
-    stored = []
-  for path in stored:
-    member = path[len(self.name) + 1:]
-    if member not in members and is_stored_value(conf, path):
-      members.append(member)
+  for prefix in [self.name, *self.old_names()]:
+    try:
+      stored = conf.paths(prefix)
+    except KeyError:
+      stored = []
+    for path in stored:
+      member = path[len(prefix) + 1:]
+      if member not in members and is_stored_value(conf, path):
+        members.append(member)
   return members
 <<helper functions>>=
 def is_stored_value(conf: "Config", path: str) -> bool:
@@ -2680,6 +2687,7 @@ class Settings:
   def __init__(self):
     self.__declared = {}
     self.__pending = []
+    self.__renames = []
 
   def setting(self, name: str, **kwargs) -> Setting:
     """
@@ -2696,8 +2704,25 @@ class Settings:
     return self.__declare(SettingFamily(prefix, **kwargs))
 
   def __declare(self, declared):
+    declared.renames = self.__renames
     self.__declared[declared.name] = declared
     return declared
+
+  def renamed(self, old: str, new: str):
+    """
+    Says that the path `old`, and everything under it, is now `new`: a 
+    setting declared at or under `new` reads its old name when the config 
+    does not hold its new one.
+    """
+    <<refuse a rename that is not one>>
+    self.__renames.append((old, new))
+
+  def current_name(self, path: str) -> typing.Optional[str]:
+    """
+    Returns the name of the declared setting that `path` is an old name of, 
+    or None if it is not one.
+    """
+    <<follow the renames of [[path]] to its current name>>
 
   def __iter__(self):
     self.import_pending()
@@ -3691,15 +3716,16 @@ def set(self, value: typing.Any, conf: "Config" = None):
     conf.read_config(default_conf_file(), writeback=True)
   if value is None:
     try:
-      warning = remove_setting(conf, self.name)
+      warnings = [remove_setting(conf, self.name)]
     except KeyError:
-      warning = None
+      warnings = []
   else:
     value = self.parse(value, self.name, conf)
     if value is None:
       raise SettingError(f"{self.name} cannot be set to no value")
-    warning = store_setting(conf, self.name, value, self)
-  if warning:
+    warnings = [store_setting(conf, self.name, value, self)]
+  warnings += forget_old_names(conf, self)
+  for warning in filter(None, warnings):
     logging.getLogger(__name__).warning(warning)
 @
 
@@ -3965,6 +3991,260 @@ def test_setting_set_checks(isolated_conf_file):
   assert json.loads(isolated_conf_file.read_text()) == {"n": 5}
 @
 
+\subsection{Renamed settings}\label{SettingRenames}
+
+A program's settings follow what they configure, so they are renamed when 
+it is: when nytid's [[todo ls]] became [[todo list]], [[todo.ls.count]] 
+became [[todo.list.count]], and every key in that section with it.
+A user's [[todo.ls.count]] must not stop applying because of that, and it 
+would, silently, since a setting that is not set is simply its default.
+So a program says what it renamed, [[renamed("todo.ls", "todo.list")]], 
+and a setting reads its old name when the file does not hold its new one.
+A rename moves a path and everything under it, as a rename of a directory 
+does, so that one call covers a whole section, and a setting declared in it 
+later.
+
+The new name wins when both are set: a user who sets the new name means it, 
+and may well still have the old one in the file from before.
+Setting or removing a setting by its new name removes the old entries, so 
+the file converges on the new names.
+Setting the old name, though, is refused: the value would go where the 
+setting no longer reads first, which is never what the user means.
+The listing says where a value comes from, an old name, and how to move 
+it.
+
+Let's verify the reading first, with renames made both before and after 
+the declarations they rename, as a program may make them in its config 
+module while the settings are declared where they are used, and a chain of 
+two renames.
+<<test functions>>=
+def test_settings_renamed():
+  registry = Settings()
+  registry.renamed("todo.ls", "todo.list")
+  count = registry.setting("todo.list.count", type=int, default=10)
+  cutoff = registry.setting("hr.medvind.cutoff", type=int)
+  registry.renamed("medvind", "hr.medvind")
+  conf = Config({"todo": {"ls": {"count": "3"}}, "medvind": {"cutoff": 5}})
+  assert count.get_with_source(conf) == \
+    (3, Source("file", "todo.ls.count in the config", "todo.ls.count"))
+  assert cutoff.get(conf) == 5
+  conf.set("todo.list.count", "4")
+  assert count.get_with_source(conf) == \
+    (4, Source("file", "todo.list.count in the config"))
+  assert count.get(Config({})) == 10
+
+  registry.renamed("todo.l", "todo.ls")
+  assert count.old_names() == ["todo.ls.count", "todo.l.count"]
+  assert count.get(Config({"todo": {"l": {"count": 2}}})) == 2
+
+  filters = registry.setting_family("todo.list.filters")
+  conf = Config({"todo": {"ls": {"filters": {"a": "x"}}}})
+  assert filters.members(conf) == ["a"]
+  assert filters["a"].get(conf) == "x"
+
+  for old, new in [("a.", "b"), ("a", ""), ("a", "a"), ("a", "a.b"),
+                   ("a.b", "a")]:
+    with pytest.raises(ValueError):
+      registry.renamed(old, new)
+@
+
+Setting a value through the setting moves it to the new name, and so does 
+removing it, whichever of the names held it, with what the moves leave 
+empty.
+<<test functions>>=
+def test_setting_set_renamed(isolated_conf_file):
+  registry = Settings()
+  registry.renamed("todo.ls", "todo.list")
+  count = registry.setting("todo.list.count", type=int)
+  isolated_conf_file.write_text(json.dumps({"todo": {"ls": {"count": 3}}}))
+  count.set(7)
+  assert json.loads(isolated_conf_file.read_text()) == \
+    {"todo": {"list": {"count": 7}}}
+  isolated_conf_file.write_text(json.dumps(
+    {"todo": {"ls": {"count": 3}, "list": {"count": 4}}}))
+  count.set(None)
+  assert json.loads(isolated_conf_file.read_text()) == {}
+@
+
+Through the command, the listing shows a value under its old name, the old 
+name cannot be set, while setting and removing the new name move or remove 
+the old entry, strict or not.
+<<test functions>>=
+def test_config_cmd_renamed(isolated_conf_file, capsys):
+  for strict in [False, True]:
+    for run in config_cmd_runners(capsys, out=True, strict=strict):
+      renamed("todo.ls", "todo.list")
+      setting("todo.list.count", type=int, default=10)
+      isolated_conf_file.write_text('{"todo":{"ls":{"count":3}}}')
+      assert run(["--settings"]) == (0,
+        f"Configuration file: {isolated_conf_file}\n"
+        f"todo.list.count = 3 (from its old name todo.ls.count in "
+        f"{isolated_conf_file}; set it again to move it)\n", "")
+      assert run(["todo.ls.count", "-s", "4"]) == (2, "",
+        "config: todo.ls.count is now todo.list.count; set that instead\n")
+      assert run(["todo.list.count", "-s", "4"]) == (0, "", "")
+      assert json.loads(isolated_conf_file.read_text()) == \
+        {"todo": {"list": {"count": 4}}}
+
+      isolated_conf_file.write_text('{"todo":{"ls":{"count":3}}}')
+      assert run(["todo.list.count", "-u"]) == (0, "", "")
+      assert json.loads(isolated_conf_file.read_text()) == {}
+      assert run(["todo.list.count", "-u"]) == \
+        (1, "", "config: no such key: todo.list.count\n")
+      assert run(["todo.ls.other", "-s", "x"])[0] == (2 if strict else 0)
+@
+
+A rename is a pair of paths, which the registry keeps in the order they 
+were made.
+Every declaration shares the registry's list, so that a rename made after a 
+declaration applies to it too, and a member of a family reads its family's.
+<<[[Setting]] methods>>=
+def old_names(self) -> typing.List[str]:
+  """
+  Returns the names the setting had before it was renamed, the latest 
+  first.
+  """
+  renames = self.family.renames if self.family else self.renames
+  return old_names_of(self.name, renames)
+<<[[SettingFamily]] methods>>=
+def old_names(self) -> typing.List[str]:
+  """
+  Returns the names the prefix of the family had before it was renamed, the 
+  latest first.
+  """
+  return old_names_of(self.name, self.renames)
+@
+
+To find the old names, we undo the renames that moved the name: a rename 
+whose new path the name is at, or under, gives the old path with the same 
+rest.
+That old name may itself have been renamed from an older one, so we undo 
+the renames of each old name we find too, until no rename applies; a name 
+is found only once, so even renames that undo each other end.
+<<helper functions>>=
+def old_names_of(name: str, renames: typing.List[
+    typing.Tuple[str, str]]) -> typing.List[str]:
+  """
+  Returns the old names of `name` under `renames`, pairs of an old and a 
+  new path, the latest rename first.
+  """
+  found = []
+  undone = [name]
+  while undone:
+    current = undone.pop(0)
+    for old, new in reversed(renames):
+      if is_at_or_under(current, new):
+        older = old + current[len(new):]
+        if older != name and older not in found:
+          found.append(older)
+          undone.append(older)
+  return found
+@
+
+A rename must be one: two paths, neither empty, with neither under the 
+other.
+An empty path would be the whole file, and a path under the other would make 
+the old entry a part of the new one, or the other way round, so that 
+removing the old entry would remove the new value with it.
+Paths end at a name, so a prefix such as [[todo.ls.]], which some programs 
+use for a section, is refused rather than taken for a name that ends in a 
+dot.
+<<refuse a rename that is not one>>=
+for path in [old, new]:
+  if not path or path.endswith("."):
+    raise ValueError(f"cannot rename {old!r} to {new!r}: "
+                     f"a path is a name, such as todo.ls")
+if is_at_or_under(old, new) or is_at_or_under(new, old):
+  raise ValueError(f"cannot rename {old!r} to {new!r}: "
+                   f"one is the other or under it")
+@
+
+A setting reads the first of its names that the file holds a value at, 
+the new name first.
+A [[null]] counts as no value, as everywhere in the file.
+<<[[Setting]] methods>>=
+def stored_name(self, conf: "Config") -> str:
+  """
+  Returns the first of the setting's names, its name and then its old 
+  names, that `conf` holds a value at, or its name if none.
+  """
+  for name in [self.name, *self.old_names()]:
+    try:
+      if conf.get(name) is not None:
+        return name
+    except KeyError:
+      pass
+  return self.name
+@
+
+Setting or removing a setting by its new name removes its old entries, 
+with what their removal leaves empty and their entries in the keyring, as 
+any removal does (\cref{ConfigUnset}).
+<<helper functions>>=
+def stored_old_names(conf: Config, setting: Setting) -> typing.List[str]:
+  """
+  Returns the old names of `setting` that `conf` holds an entry at.
+  """
+  stored = []
+  for name in setting.old_names():
+    try:
+      conf.get(name)
+    except KeyError:
+      continue
+    stored.append(name)
+  return stored
+
+def forget_old_names(conf: Config, setting: Setting) -> typing.List[str]:
+  """
+  Removes the entries of `setting` under its old names from `conf`. Returns 
+  the warnings of the removals.
+  """
+  return [remove_setting(conf, name)
+          for name in stored_old_names(conf, setting)]
+<<remove the old names of the setting at [[path]]>>=
+if declared:
+  for warning in filter(None, forget_old_names(conf, declared)):
+    print(f"config: warning: {warning}", file=sys.stderr)
+@
+
+The command refuses to set an old name of a declared setting, as a usage 
+error, and names the new one.
+To find it we follow the renames forward, the way [[old_names_of]] follows 
+them back, until no rename applies, and then only if a setting is declared 
+there: an old name of something that is not declared is an ordinary path, 
+which the command sets unless it is strict.
+<<refuse an old name of a declared setting>>=
+current = declared_settings().current_name(path)
+if current:
+  config_usage_error(f"{path} is now {current}; set that instead")
+<<follow the renames of [[path]] to its current name>>=
+self.import_pending()
+current = path
+seen = {path}
+moved = True
+while moved:
+  moved = False
+  for old, new in self.__renames:
+    if is_at_or_under(current, old):
+      current = new + current[len(old):]
+      moved = current not in seen
+      seen.add(current)
+      break
+if current == path or self.find(current) is None:
+  return None
+return current
+@
+
+The default registry has a module-level [[renamed]], like [[setting]].
+<<helper functions>>=
+def renamed(old: str, new: str):
+  """
+  Says that the path `old`, and everything under it, is now `new`, in the 
+  default registry `settings`.
+  """
+  settings.renamed(old, new)
+@
+
 \section{The [[config]] command}\label{ConfigCmd}
 
 We will provide the [[config]] command as outlined above.
@@ -4068,6 +4348,7 @@ def config_cmd(path: Annotated[str, path_arg] = "",
     <<check [[values]] against the setting declared at [[path]]>>
     usable = usable_family_members(declared_settings(), conf, path)
     <<set [[values]] at [[path]] or exit with an error>>
+    <<remove the old names of the setting at [[path]]>>
     <<warn of the members that the change left unusable>>
     <<note an environment variable that wins over the file>>
   else:
@@ -4268,19 +4549,29 @@ entry, and sets another value afterwards, merges its own copy back in and
 the entry returns.
 <<remove the entry at [[path]] or exit with an error>>=
 <<refuse a [[path]] inside the mark of a secret>>
+declared = declared_settings().find(path)
+old_names = stored_old_names(conf, declared) if declared else []
 try:
   conf.get(path)
+  stored = True
 except KeyError:
+  stored = False
+if not stored and not old_names:
   config_error(f"no such key: {path}")
 try:
-  warning = remove_setting(conf, path)
+  warnings = [remove_setting(conf, path)] if stored else []
+  if declared:
+    warnings += forget_old_names(conf, declared)
 except KeyError as err:
   config_error(f"cannot unset {path}: {err.args[0]}")
 except OSError as err:
   config_error(f"cannot unset {path}: {err}")
-if warning:
+for warning in filter(None, warnings):
   print(f"config: warning: {warning}", file=sys.stderr)
 @
+(The entries under the old names of a declared setting go with it, as 
+\cref{SettingRenames} explains, so a path whose value is only under an old 
+name is there to remove.)
 
 Let's verify both commands: [[--unset]] removes the entry, keeping its
 siblings, and [[-s ""]] stores an empty string.
@@ -4515,6 +4806,9 @@ def setting_line(setting: Setting, conf: Config) -> str:
   shown = shown_value(setting, value)
   if source.kind == "default":
     return f"{setting.name} = {shown} (default)"
+  if source.old_name:
+    return (f"{setting.name} = {shown} (from its old name {source}; "
+            f"set it again to move it)")
   if source.kind == "file" and setting.secret:
     return (f"{setting.name} = {shown} (from {source}; "
             f"set it again to move it to the keyring)")
@@ -4838,6 +5132,7 @@ The same goes for a path that the registry's credential policy covers
 words on where it goes instead, and can be removed.
 <<check [[values]] against the setting declared at [[path]]>>=
 <<refuse a [[path]] inside the mark of a secret>>
+<<refuse an old name of a declared setting>>
 declared = declared_settings().find(path)
 if declared_settings().protects(path):
   config_usage_error(declared_settings().credential_refusal.format(name=path))
