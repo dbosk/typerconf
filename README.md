@@ -195,9 +195,10 @@ and `KEYS.members()` gives the members the program knows of and those
 the file holds. `validate` raises `ValueError` for a value it refuses;
 for a family it gets the member's name and the config too. A value that
 cannot be used raises `config.SettingError`, whose message names the
-setting and where the value came from; a program that would rather warn
-and go on reads `PROXY.get_or_default()`, which logs the error once and
-gives the default.
+setting and where the value came from, and so does a default file that
+cannot be read, whose message names the file; a program that would
+rather warn and go on reads `PROXY.get_or_default()`, which logs the
+error once and gives the default.
 
 An option given once for the whole program, which code deep down reads
 through the setting, overrides it until it is cleared:

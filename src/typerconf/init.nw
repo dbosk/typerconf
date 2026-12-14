@@ -1878,11 +1878,38 @@ Where the file holds the mark of a secret, the value is in the keyring
 A [[null]] in the file counts as not set, as [[None]] does in the program, 
 and so does a value that the setting's type says is no value, in the file or 
 in the variable (\cref{SettingTypes}).
+A default file that cannot be read, one that is not JSON or that the user 
+cannot open, is a [[SettingError]]: none of its values can be used, and a 
+reader that falls back on a value that cannot be used ([[get_or_default]] 
+below) must fall back on this too, or a broken file would raise deep in the 
+program where a bad value does not.
+The message is the file's, which names it, not the setting's, since the 
+fault is the file's and is the same for every setting read from it.
+A [[conf]] given by the program was read by the program, which has seen its 
+errors already; the [[config]] command reads its own and reports them as 
+failures (\cref{ConfigCmdErrors}).
+A family reads the default file for its members too 
+([[SettingFamily.members]] below), so both reads go through one function.
+An [[OSError]], such as a file the user cannot read, becomes a 
+[[SettingError]] too, which is not an [[OSError]]: a program that reads a 
+setting expects the errors of a setting, not of the file system.
+<<helper functions>>=
+def read_settings_file(conf_file: str) -> "Config":
+  """
+  Returns the config in `conf_file`, the default config file, read now for 
+  reading settings. Raises `SettingError`, with the file's error, which names 
+  the file, if it cannot be read.
+  """
+  conf = Config()
+  try:
+    conf.read_config(conf_file)
+  except (ValueError, OSError) as err:
+    raise SettingError(str(err)) from None
+  return conf
 <<return the value in [[conf]] if it has one>>=
 if conf is None:
   conf_file = default_conf_file()
-  conf = Config()
-  conf.read_config(conf_file)
+  conf = read_settings_file(conf_file)
 else:
   conf_file = conf.conf_file or "the config"
 stored = self.stored_name(conf)
@@ -1995,6 +2022,47 @@ def test_setting_get_or_default(isolated_conf_file, caplog):
     assert bad_default.get_or_default() is None
   assert caplog.messages == [
     'the default of b must be an integer, not "seven"; it is ignored']
+@
+
+A file that cannot be read is a value that cannot be used too: none of the
+file's values can.
+So reading a setting from the default file turns the file's error into a
+[[SettingError]], and [[get_or_default]] falls back on the default with one
+warning, since the message names the file and not the setting.
+The members of a family are read from the file in the same way, so a 
+program that lists them first ([[{m: KEYS[m].get_or_default() for m in 
+KEYS.members()}]]) has a [[SettingError]] there too.
+[[Config]] itself is unchanged: [[read_config]] still raises the file's own 
+error.
+<<test functions>>=
+def test_setting_get_or_default_with_a_file_that_cannot_be_read(
+    isolated_conf_file, caplog):
+  registry = Settings()
+  n = registry.setting("n", type=int, default=7)
+  m = registry.setting("m", type=int, default=8)
+  keys = registry.setting_family("keys", names=["a"])
+  for text, words in (('{"n": ', "could not be decoded"),
+                      ("[1, 2]", "must hold a JSON object, not a list")):
+    isolated_conf_file.write_text(text)
+    with pytest.raises(SettingError, match=words):
+      n.get()
+    with pytest.raises(SettingError, match=words):
+      keys.members()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+      assert n.get_or_default() == 7
+      assert m.get_or_default() == 8
+    assert len(caplog.messages) == 1, caplog.messages
+    assert str(isolated_conf_file) in caplog.messages[0]
+    assert caplog.messages[0].endswith("; the default applies")
+  isolated_conf_file.unlink()
+  isolated_conf_file.mkdir()
+  with pytest.raises(SettingError, match="Is a directory"):
+    n.get()
+  with pytest.raises(SettingError, match="Is a directory"):
+    keys.members()
+  with pytest.raises(IsADirectoryError):
+    Config().read_config(str(isolated_conf_file))
 @
 
 A command-line option wins over all three sources.
@@ -2635,11 +2703,10 @@ def members(self, conf: "Config" = None) -> typing.List[str]:
   """
   Returns the members the program knows of, then those `conf` holds (by 
   default the default config file), as the parts of their names after the 
-  prefix.
+  prefix. Raises `SettingError` if the default file cannot be read.
   """
   if conf is None:
-    conf = Config()
-    conf.read_config(default_conf_file())
+    conf = read_settings_file(default_conf_file())
   members = self.known_members()
   for prefix in [self.name, *self.old_names()]:
     try:
