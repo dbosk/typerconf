@@ -5653,7 +5653,17 @@ unknown path is how a user cleans up after a mistyped one.
 The same goes for a path that the registry's credential policy covers 
 (\cref{SettingRegistry}), which is refused when set, with the program's 
 words on where it goes instead, and can be removed.
+
+A path with an empty part, such as [[tui.keys.]] or [[tui..keys]], is 
+refused first, in any mode.
+It names no setting: a key of no letters cannot be shown or typed back, 
+so it is always a slip, often a completion taken one step too far.
+Refused later, it would get the wrong reason: the credential policy reads 
+its words, and [[tui.keys.]] would be told to go in the environment as an 
+API key.
 <<check [[values]] against the setting declared at [[path]]>>=
+if "" in path.split("."):
+  config_usage_error(f"{path}: a name has no empty parts")
 <<refuse a [[path]] inside the mark of a secret>>
 <<refuse an old name of a declared setting>>
 declared = declared_settings().find(path)
@@ -6685,6 +6695,20 @@ def test_config_cmd_protects_credentials(isolated_conf_file, capsys):
     assert run(["db.password", "-s", "pw"]) == (0, "", "")
     assert run(["db.password"]) == (0, "db.password = ***\n", "")
     assert run(["scopus.api_key", "-u"]) == (0, "", "")
+@
+
+A path with an empty part gets its own reason, not the credential 
+policy's, in strict mode or not, and nothing is written.
+<<test functions>>=
+def test_config_cmd_refuses_an_empty_part(isolated_conf_file, capsys):
+  for strict in (False, True):
+    for run in config_cmd_runners(capsys, strict=strict):
+      setting_family("tui.keys")
+      protect_credentials()
+      for path in ("tui.keys.", "tui..keys", ".email"):
+        assert run([path, "-s", "x"]) == \
+          (2, f"config: {path}: a name has no empty parts\n")
+      assert not isolated_conf_file.exists()
 @
 
 A program can say why in its own words, hide with its own text and decide 
