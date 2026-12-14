@@ -47,6 +47,8 @@ To remove the entry, use \verb|--unset| (\verb|-u|):
 \end{minted}
 Up to version~2 an empty string removed the entry; now \verb|-s ""| 
 stores the empty string.
+Removing an entry also removes the objects that it leaves empty along its 
+path, so no \verb|"schedule": {}| is left behind.
 The command refuses \verb|--unset| without a path, since that would remove 
 the whole configuration, and together with \verb|--set|.
 A key that doesn't exist gives a one-line error and exit status~1.
@@ -108,6 +110,13 @@ config.set_app_name("nytid")            # not the name of a wrapper script
 if args.config_file:                    # the user chose a file
   config.set_conf_file(args.config_file)
 \end{minted}
+A program with its own environment variable for the file gives 
+\mintinline{python}{set_conf_file} a function, which is asked each time 
+and returns \mintinline{python}{None} when the user chose nothing:
+\begin{minted}{python}
+config.set_conf_file(lambda: os.environ.get("NYTID_HOME") and
+                     os.path.join(os.environ["NYTID_HOME"], "config.json"))
+\end{minted}
 Call \mintinline{python}{set_conf_file} only for a file the user chose 
 explicitly, never with a default of the program's own: it wins over the 
 environment variable, as a command-line option conventionally does, so a 
@@ -119,6 +128,11 @@ test suite, which should never touch the user's real file:
 def isolated_config(tmp_path, monkeypatch):
   monkeypatch.setenv("TYPERCONF_FILE", str(tmp_path / "config.json"))
 \end{minted}
+A test run by \verb|pytest| that would still write a file in the user's 
+config directory gets a \verb|RuntimeError| instead.
+
+An empty or blank file is an empty config; a file that is not JSON, or 
+holds JSON that is not an object, is an error that names the file.
 
 The file is written atomically and readable only by its owner, so a failed 
 write leaves the old file intact.
@@ -172,7 +186,8 @@ the file holds.
 it gets the member's name and the config too.
 A value that cannot be used raises \verb|config.SettingError|, whose message 
 names the setting and where the value came from; a program that would rather 
-warn and go on can catch it and use \verb|PROXY.default_value()|.
+warn and go on reads \verb|PROXY.get_or_default()|, which logs the error 
+once and gives the default.
 
 An option given once for the whole program, which code deep down reads 
 through the setting, overrides it until it is cleared:
@@ -192,6 +207,25 @@ still listed and checked if the program names the modules:
 \verb|config.declared_in("scholar.snowball")| imports them when the 
 settings are first listed or searched, and leaves out a module whose own 
 dependency is missing, an optional package say.
+A module that is slow to import can come with the names it declares, a 
+family's prefix ending in a dot:
+\begin{minted}{python}
+config.declared_in("scholar.llmtools", names=["max_read"])
+config.declared_in("scholar.tui", names=["tui.keys."])
+\end{minted}
+Then completion and the refusals know the names without importing it, 
+looking up a setting imports only its module, and only a full listing 
+imports them all.
+Importing such a module checks that it declares what it names, and nothing 
+else, so the program's tests catch a list that has drifted.
+
+A program that renames its settings, as when a command is renamed, says so, 
+and the old names keep applying until they are set again:
+\begin{minted}{python}
+config.renamed("todo.ls", "todo.list")  # and everything under it
+\end{minted}
+A setting reads its new name, else its old one; setting or removing the new 
+name removes the old entry, and setting an old name is refused.
 
 The \verb|config| command then lists the declared settings:
 \begin{minted}{text}
@@ -207,6 +241,8 @@ tui.keys.keep = s (default)
 tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
     leave the text interface
 \end{minted}
+\verb|scholar config tui.keys --settings| lists only the settings at or 
+under \verb|tui.keys|.
 Completing a path offers the declared settings with what they mean, which 
 shells such as \verb|zsh| show next to them; a family is offered as its 
 prefix, \verb|tui.keys.|, and its members once the prefix is typed.
@@ -218,6 +254,8 @@ With \verb|config.add_config_cmd(cli, strict=True)|, the command also
 refuses to set a path that is not declared, and suggests the closest 
 declared names; leave it off when the config also holds values the program 
 does not read.
+A change to a member of a family that makes another member unusable, by a 
+check that compares them, is made with a warning that names that member.
 A program can also keep credentials out of the file:
 after \verb|config.protect_credentials()|, a path that no setting declares 
 and whose name looks like a credential (\verb|scopus.api_key|, 

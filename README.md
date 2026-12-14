@@ -51,9 +51,14 @@ than one value (`-s a -s b`) makes a list. To remove the entry, use
 ```
 
 Up to version 2 an empty string removed the entry; now `-s ""` stores
-the empty string. The command refuses `--unset` without a path, since
-that would remove the whole configuration, and together with `--set`. A
-key that doesn't exist gives a one-line error and exit status 1.
+the empty string. Removing an entry also removes the objects that it
+leaves empty along its path, so no `"schedule": {}` is left behind. The
+command refuses `--unset` without a path, since that would remove the
+whole configuration, and together with `--set`. A key that doesn't exist
+gives a one-line error and exit status 1. A command line that the
+command refuses, such as options that exclude each other or a value that
+a declared setting does not accept, is a usage error with exit status 2,
+as Typer and `argparse` give for their own.
 
 We can do this with both `typer` (and `click`) and `argparse`. With
 `typer`:
@@ -113,6 +118,15 @@ if args.config_file:                    # the user chose a file
   config.set_conf_file(args.config_file)
 ```
 
+A program with its own environment variable for the file gives
+`set_conf_file`{.python} a function, which is asked each time and
+returns `None`{.python} when the user chose nothing:
+
+``` python
+config.set_conf_file(lambda: os.environ.get("NYTID_HOME") and
+                     os.path.join(os.environ["NYTID_HOME"], "config.json"))
+```
+
 Call `set_conf_file`{.python} only for a file the user chose explicitly,
 never with a default of the program's own: it wins over the environment
 variable, as a command-line option conventionally does, so a default
@@ -125,6 +139,12 @@ which should never touch the user's real file:
 def isolated_config(tmp_path, monkeypatch):
   monkeypatch.setenv("TYPERCONF_FILE", str(tmp_path / "config.json"))
 ```
+
+A test run by `pytest` that would still write a file in the user's
+config directory gets a `RuntimeError` instead.
+
+An empty or blank file is an empty config; a file that is not JSON, or
+holds JSON that is not an object, is an error that names the file.
 
 The file is written atomically and readable only by its owner, so a
 failed write leaves the old file intact. Writing back takes a lock and
@@ -175,7 +195,8 @@ the file holds. `validate` raises `ValueError` for a value it refuses;
 for a family it gets the member's name and the config too. A value that
 cannot be used raises `config.SettingError`, whose message names the
 setting and where the value came from; a program that would rather warn
-and go on can catch it and use `PROXY.default_value()`.
+and go on reads `PROXY.get_or_default()`, which logs the error once and
+gives the default.
 
 An option given once for the whole program, which code deep down reads
 through the setting, overrides it until it is cleared:
@@ -195,7 +216,30 @@ Settings declared in modules that the program imports only when needed
 are still listed and checked if the program names the modules:
 `config.declared_in("scholar.snowball")` imports them when the settings
 are first listed or searched, and leaves out a module whose own
-dependency is missing, an optional package say.
+dependency is missing, an optional package say. A module that is slow to
+import can come with the names it declares, a family's prefix ending in
+a dot:
+
+``` python
+config.declared_in("scholar.llmtools", names=["max_read"])
+config.declared_in("scholar.tui", names=["tui.keys."])
+```
+
+Then completion and the refusals know the names without importing it,
+looking up a setting imports only its module, and only a full listing
+imports them all. Importing such a module checks that it declares what
+it names, and nothing else, so the program's tests catch a list that has
+drifted.
+
+A program that renames its settings, as when a command is renamed, says
+so, and the old names keep applying until they are set again:
+
+``` python
+config.renamed("todo.ls", "todo.list")  # and everything under it
+```
+
+A setting reads its new name, else its old one; setting or removing the
+new name removes the old entry, and setting an old name is refused.
 
 The `config` command then lists the declared settings:
 
@@ -213,23 +257,26 @@ tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
     leave the text interface
 ```
 
-Completing a path offers the declared settings with what they mean,
-which shells such as `zsh` show next to them; a family is offered as its
-prefix, `tui.keys.`, and its members once the prefix is typed. A value
-set with `--set` for a declared setting is converted and checked before
-anything is written, and stored as its type: `config max_read -s 5`
-stores the number 5. Paths that are not declared still store strings.
-With `config.add_config_cmd(cli, strict=True)`, the command also refuses
-to set a path that is not declared, and suggests the closest declared
-names; leave it off when the config also holds values the program does
-not read. A program can also keep credentials out of the file: after
-`config.protect_credentials()`, a path that no setting declares and
-whose name looks like a credential (`scopus.api_key`, `token`,
-`dbpassword`, but not `monkey`) is refused by `--set`, with advice to
-use the environment, and hidden when the config is shown, as is a list
-that holds such a name. Its arguments give the program's own refusal,
-hidden text and rule. A password or token that the program needs is
-better declared as a secret:
+`scholar config tui.keys --settings` lists only the settings at or under
+`tui.keys`. Completing a path offers the declared settings with what
+they mean, which shells such as `zsh` show next to them; a family is
+offered as its prefix, `tui.keys.`, and its members once the prefix is
+typed. A value set with `--set` for a declared setting is converted and
+checked before anything is written, and stored as its type:
+`config max_read -s 5` stores the number 5. Paths that are not declared
+still store strings. With `config.add_config_cmd(cli, strict=True)`, the
+command also refuses to set a path that is not declared, and suggests
+the closest declared names; leave it off when the config also holds
+values the program does not read. A change to a member of a family that
+makes another member unusable, by a check that compares them, is made
+with a warning that names that member. A program can also keep
+credentials out of the file: after `config.protect_credentials()`, a
+path that no setting declares and whose name looks like a credential
+(`scopus.api_key`, `token`, `dbpassword`, but not `monkey`) is refused
+by `--set`, with advice to use the environment, and hidden when the
+config is shown, as is a list that holds such a name. Its arguments give
+the program's own refusal, hidden text and rule. A password or token
+that the program needs is better declared as a secret:
 
 ``` python
 PASSWORD = config.setting("credentials.password", env="KTH_PASSWD",
