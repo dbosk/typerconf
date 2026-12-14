@@ -1483,7 +1483,7 @@ class Setting:
     self.type = type
     self.validate = validate
     self.redact = redact
-    self.help = help
+    self.__help = help
     self.family = family
     <<convert a constant [[default]] to [[type]]>>
     self.default = default
@@ -1500,7 +1500,8 @@ class Setting:
   type that the setting does not accept;
 - `redact`, a function that returns the text to show for a value, e.g. a 
   proxy URL without its password;
-- `help`, what the setting means, in a line.
+- `help`, what the setting means, in a line, or a function without 
+  arguments that returns it;
 - `family`, the family the setting belongs to (see `setting_family`).
 @
 
@@ -1518,6 +1519,15 @@ imported, not when a user happens to need the default.
 <<convert a constant [[default]] to [[type]]>>=
 if default is not None and not callable(default):
   default = self.convert(default, f"the default of {name}")
+@
+
+The help may be a function for the same reason, and the help of a family's 
+member is one (\cref{SettingFamily}).
+<<[[Setting]] methods>>=
+@property
+def help(self) -> str:
+  """What the setting means, in a line."""
+  return self.__help() if callable(self.__help) else self.__help
 @
 
 Reading walks through the sources in order.
@@ -1976,6 +1986,8 @@ class SettingFamily:
                type=str,
                validate: typing.Callable = None,
                names: typing.Callable = None,
+               defaults=None,
+               member_help=None,
                redact: typing.Callable = None,
                help: str = ""):
     """
@@ -1986,13 +1998,18 @@ class SettingFamily:
       member `name` does not accept, given the config `conf` (which may be 
       None) to compare it with the other members;
     - `names()` returns the members the program knows of, as the parts of 
-      their names after the prefix.
+      their names after the prefix;
+    - `defaults` maps members to their defaults, and `member_help` maps 
+      members to what they mean; each is a mapping or a function without 
+      arguments that returns one, called only when a member needs it.
     """
     check_setting_type(type)
     self.name = prefix
     self.type = type
     self.validate = validate
     self.names = names
+    self.defaults = defaults
+    self.member_help = member_help
     self.redact = redact
     self.help = help
 
@@ -2006,7 +2023,79 @@ class SettingFamily:
     after the prefix, e.g. `keep` for `tui.keys.keep`.
     """
     return Setting(f"{self.name}.{member}", type=self.type,
-                   redact=self.redact, help=self.help, family=self)
+                   default=lambda: self.default_of(member),
+                   redact=self.redact,
+                   help=lambda: self.help_of(member) or self.help,
+                   family=self)
+
+  <<[[SettingFamily]] methods>>
+@
+
+A member's default and meaning come from the family's mappings, which are 
+looked up only when the member needs them: [[family[member]]] makes the 
+member, which the command does for every path it checks, and a program's 
+mapping may need an expensive import, as scholar's TUI does.
+So the member gets functions that look up the mappings, rather than their 
+values.
+A member without help of its own has the family's.
+<<[[SettingFamily]] methods>>=
+def default_of(self, member: str) -> typing.Any:
+  """Returns the default of `member`, or None if it has none."""
+  return family_mapping(self.defaults).get(member)
+
+def help_of(self, member: str) -> str:
+  """Returns what `member` means, if it has a meaning of its own, or ""."""
+  return family_mapping(self.member_help).get(member, "")
+<<helper functions>>=
+def family_mapping(mapping) -> dict:
+  """
+  Returns `mapping`, or what it returns if it is a function, or an empty 
+  mapping if it is None.
+  """
+  if callable(mapping):
+    return mapping()
+  return mapping or {}
+@
+
+The members a family knows of are those that the program names, then those 
+that have defaults, which are members even if the program names none.
+Those in a config are added after them, which may include members that the 
+program no longer knows.
+In the config, the members are the values below the prefix, not the objects 
+that hold them.
+A program needs them all to read a family, such as scholar's keymap, 
+[[{m: KEYS[m].get() for m in KEYS.members()}]], so this is a method.
+<<[[SettingFamily]] methods>>=
+def known_members(self) -> typing.List[str]:
+  """
+  Returns the members the program knows of: those `names` returns, then 
+  those that have defaults.
+  """
+  members = list(self.names()) if self.names else []
+  members += [member for member in family_mapping(self.defaults)
+              if member not in members]
+  return members
+
+def members(self, conf: "Config" = None) -> typing.List[str]:
+  """
+  Returns the members the program knows of, then those `conf` holds (by 
+  default the default config file), as the parts of their names after the 
+  prefix.
+  """
+  if conf is None:
+    conf = Config()
+    conf.read_config(default_conf_file())
+  members = self.known_members()
+  try:
+    stored = conf.paths(self.name)
+  except KeyError:
+    stored = []
+  for path in stored:
+    member = path[len(self.name) + 1:]
+    if member not in members and \
+        not isinstance(conf.get(path), (dict, list)):
+      members.append(member)
+  return members
 @
 
 Let's verify a family one and three levels below its prefix, and that its 
@@ -2030,6 +2119,33 @@ def test_setting_family():
   assert not keys.covers("tui.keysx.a")
   assert not keys.covers("tui.keys.")
   assert declared.find("tui.keys") is None
+@
+
+A family may give each member a default and a meaning of its own, the 
+TUI's default keys for instance, through functions that are called only when 
+a member needs them.
+The members a family knows of are those it names, then those it has defaults 
+for, then those the file holds.
+<<test functions>>=
+def test_setting_family_defaults_and_help(isolated_conf_file):
+  calls = []
+  def defaults():
+    calls.append("called")
+    return {"keep": "s", "quit": "q"}
+  keys = Settings().setting_family(
+    "tui.keys", names=lambda: ["keep", "skip"], defaults=defaults,
+    member_help={"keep": "keep the paper"}, help="keys of the TUI")
+  keep = keys["keep"]
+  assert calls == []
+  assert keep.help == "keep the paper"
+  assert keys["skip"].help == "keys of the TUI"
+  conf = Config({"tui": {"keys": {"quit": "x", "extra": "e"}}})
+  assert keep.get_with_source(conf) == ("s", Source("default", "default"))
+  assert keys["quit"].get(conf) == "x"
+  assert keys["skip"].get(conf) is None
+  assert keys.members(conf) == ["keep", "skip", "quit", "extra"]
+  isolated_conf_file.write_text(json.dumps({"tui": {"keys": {"own": "o"}}}))
+  assert keys.members() == ["keep", "skip", "quit", "own"]
 @
 
 \subsection{The registry of declared settings}\label{SettingRegistry}
@@ -2899,8 +3015,8 @@ def print_settings(registry: "Settings", conf: Config):
       <<print the members of the family [[item]]>>
     else:
       print(setting_line(item, conf))
-    if item.help:
-      print(f"    {item.help}")
+      if item.help:
+        print(f"    {item.help}")
 @
 
 The line of a setting has three forms, one for each kind of source:
@@ -2976,38 +3092,26 @@ We find the most specific declaration as the command does when it sets a
 value (\cref{SettingRegistry}).
 A family with no member to show still shows a line with a placeholder, so 
 that the user sees where its members go.
+The meaning that the members share follows them.
+When the members also have meanings of their own, each is shown under its 
+member, and the shared one opens the family instead, on a line of its own, 
+so that the two kinds cannot be confused.
 <<print the members of the family [[item]]>>=
+own_help = item.member_help is not None
+if own_help and item.help:
+  print(f"{item.name}.<...>: {item.help}")
 shown = 0
-for name in family_members(item, conf):
+for name in item.members(conf):
   member = registry.find(f"{item.name}.{name}")
   if member.family is item:
     print(setting_line(member, conf))
+    if own_help and item.help_of(name):
+      print(f"    {item.help_of(name)}")
     shown += 1
 if not shown:
   print(setting_line(item["<...>"], conf))
-@
-
-The members of a family are those the program names and those the file 
-holds, which may include members that the program no longer knows.
-In the file, the members are the values below the prefix, not the objects 
-that hold them.
-<<helper functions>>=
-def family_members(family: SettingFamily, conf: Config) -> typing.List[str]:
-  """
-  Returns the members of `family` that the program names and those that 
-  `conf` holds, as the parts of their names after the prefix.
-  """
-  members = list(family.names()) if family.names else []
-  try:
-    stored = conf.paths(family.name)
-  except KeyError:
-    stored = []
-  for path in stored:
-    member = path[len(family.name) + 1:]
-    if member not in members and \
-        not isinstance(conf.get(path), (dict, list)):
-      members.append(member)
-  return members
+if item.help and not own_help:
+  print(f"    {item.help}")
 @
 
 The listing is about all settings, so a path or a change with it is a 
@@ -3122,6 +3226,25 @@ def test_config_cmd_redaction_that_fails(isolated_conf_file, capsys):
       f"net.token = *** (from net.token in {isolated_conf_file})"]
 <<test imports>>=
 import re
+@
+
+A family whose members have meanings of their own opens with the meaning 
+they share, and shows each member's under its line.
+<<test functions>>=
+def test_config_cmd_lists_family_member_help(isolated_conf_file, capsys):
+  isolated_conf_file.write_text(json.dumps({"tui": {"keys": {"quit": "x"}}}))
+  for run in config_cmd_runners(capsys, out=True):
+    setting_family("tui.keys", defaults=lambda: {"keep": "s", "quit": "q"},
+                   member_help={"keep": "keep the paper",
+                                "quit": "leave the TUI"},
+                   help="keys of the TUI")
+    assert run(["--settings"]) == (0, f"""Configuration file: {isolated_conf_file}
+tui.keys.<...>: keys of the TUI
+tui.keys.keep = s (default)
+    keep the paper
+tui.keys.quit = x (from tui.keys.quit in {isolated_conf_file})
+    leave the TUI
+""", "")
 @
 
 \subsubsection{Checking the values the user sets}
@@ -3697,8 +3820,7 @@ For a family we offer the members the program knows of.
 <<add the declared names that start with [[initial_path]] to [[paths]]>>=
 for item in settings or []:
   if isinstance(item, SettingFamily):
-    names = [f"{item.name}.{member}"
-             for member in (item.names() if item.names else [])]
+    names = [f"{item.name}.{member}" for member in item.known_members()]
   else:
     names = [item.name]
   paths += [name for name in names
