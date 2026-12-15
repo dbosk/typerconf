@@ -787,4 +787,4 @@ keyring = ["keyring"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.10"
-content-hash = "bab59ecfebede69907dd2d9bb2e62835e2580d38e82c1f92886750d1fdce6e00"
+content-hash = "2a9c0e5206a226c7270488a5933bf7de1bd801fbdbd42a626036db14169f6df2"

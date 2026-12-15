@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "typerconf"
-version = "3.0"
+version = "3.1.0"
 description = "Library to read and write configs using API and CLI with Typer"
 authors = ["Daniel Bosk <daniel@bosk.se>"]
 license = "MIT"
@@ -36,7 +36,7 @@ python = "^3.10"
 typer = ">=0.25.1"
 platformdirs = "^4.9.6"
 filelock = ">=3.12"
-keyring = {version = ">=25", optional = true}
+keyring = {version = ">=24.2", optional = true}
 
 [tool.poetry.extras]
 keyring = ["keyring"]

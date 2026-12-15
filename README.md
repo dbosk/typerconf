@@ -54,11 +54,12 @@ Up to version 2 an empty string removed the entry; now `-s ""` stores
 the empty string. Removing an entry also removes the objects that it
 leaves empty along its path, so no `"schedule": {}` is left behind. The
 command refuses `--unset` without a path, since that would remove the
-whole configuration, and together with `--set`. A key that doesn't exist
-gives a one-line error and exit status 1. A command line that the
-command refuses, such as options that exclude each other or a value that
-a declared setting does not accept, is a usage error with exit status 2,
-as Typer and `argparse` give for their own.
+whole configuration, and together with `--set`. It refuses `--set`
+without a path too, and a path with an empty part, such as `tui.keys.`.
+A key that doesn't exist gives a one-line error and exit status 1. A
+command line that the command refuses, such as options that exclude each
+other or a value that a declared setting does not accept, is a usage
+error with exit status 2, as Typer and `argparse` give for their own.
 
 We can do this with both `typer` (and `click`) and `argparse`. With
 `typer`:
@@ -147,12 +148,20 @@ An empty or blank file is an empty config; a file that is not JSON,
 holds JSON that is not an object, or nests deeper than a hundred levels,
 is an error that names the file.
 
-The file is written atomically and readable only by its owner, so a
-failed write leaves the old file intact. Writing back takes a lock and
-first merges in what other programs have written, so values set by two
-programs at once are both kept (a key that one program removes can,
-however, come back from the other's copy). The directory of the file
-must be writable, since the lock and the temporary file go there.
+The file is written atomically, so a failed write leaves the old file
+intact. A new file is readable only by its owner; an existing one keeps
+its mode, and its group when the writer is a member of it, so a file
+that a group shares stays shared, unless a secret is written to it
+without a keyring, which makes it the owner's alone. Writing back takes
+a lock and first merges in what other programs have written, so values
+set by two programs at once are both kept (a key that one program
+removes can, however, come back from the other's copy). The directory of
+the file must be writable, since the lock and the temporary file go
+there; the lock file, `.config.json.lock` next to `config.json`, stays,
+hidden by its dot (a git repository needs `.*.lock` in its
+`.gitignore`), and it may be written by those who may write the file
+when the lock is made; after `chmod` on the file, change or remove the
+lock too.
 
 ### Declaring settings {#DeclaringSettings}
 
@@ -195,9 +204,10 @@ and `KEYS.members()` gives the members the program knows of and those
 the file holds. `validate` raises `ValueError` for a value it refuses;
 for a family it gets the member's name and the config too. A value that
 cannot be used raises `config.SettingError`, whose message names the
-setting and where the value came from; a program that would rather warn
-and go on reads `PROXY.get_or_default()`, which logs the error once and
-gives the default.
+setting and where the value came from, and so does a default file that
+cannot be read, whose message names the file; a program that would
+rather warn and go on reads `PROXY.get_or_default()`, which logs the
+error once and gives the default.
 
 An option given once for the whole program, which code deep down reads
 through the setting, overrides it until it is cleared:
@@ -320,6 +330,13 @@ function gets the final value and needs no default of its own:
 def ask(max_read: Annotated[int, typer.Option(**MAX_READ.opt_kwargs())]):
   ...
 ```
+
+A value in the file or the variable that the setting cannot use is a
+usage error of that option (exit status 2). A default file that cannot
+be read is not the option's fault: the command prints the file's error
+and exits with status 1, and a program that reads settings itself can
+tell it apart, as `config.ConfigFileError`, a kind of
+`config.SettingError`.
 
 With `argparse`, the option's value is `None` when it is not given, and
 `resolve` looks up the rest:
