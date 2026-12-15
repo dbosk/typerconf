@@ -159,7 +159,9 @@ removes can, however, come back from the other's copy). The directory of
 the file must be writable, since the lock and the temporary file go
 there; the lock file, `.config.json.lock` next to `config.json`, stays,
 hidden by its dot (a git repository needs `.*.lock` in its
-`.gitignore`), and it may be written by those who may write the file.
+`.gitignore`), and it may be written by those who may write the file
+when the lock is made; after `chmod` on the file, change or remove the
+lock too.
 
 ### Declaring settings {#DeclaringSettings}
 

@@ -150,7 +150,8 @@ The directory of the file must be writable, since the lock and the temporary
 file go there; the lock file, \verb|.config.json.lock| next to 
 \verb|config.json|, stays, hidden by its dot (a git repository needs 
 \verb|.*.lock| in its \verb|.gitignore|), and it may be written by those 
-who may write the file.
+who may write the file when the lock is made; after \verb|chmod| on the 
+file, change or remove the lock too.
 
 \subsubsection{Declaring settings}\label{DeclaringSettings}
 
