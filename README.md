@@ -150,15 +150,16 @@ is an error that names the file.
 
 The file is written atomically, so a failed write leaves the old file
 intact. A new file is readable only by its owner; an existing one keeps
-its mode, so a file that a group shares stays shared, unless a secret is
-written to it without a keyring, which makes it the owner's alone.
-Writing back takes a lock and first merges in what other programs have
-written, so values set by two programs at once are both kept (a key that
-one program removes can, however, come back from the other's copy). The
-directory of the file must be writable, since the lock and the temporary
-file go there; the lock file, `.config.json.lock` next to `config.json`,
-stays, hidden by its dot (a git repository needs `.*.lock` in its
-`.gitignore`).
+its mode, and its group when the writer is a member of it, so a file
+that a group shares stays shared, unless a secret is written to it
+without a keyring, which makes it the owner's alone. Writing back takes
+a lock and first merges in what other programs have written, so values
+set by two programs at once are both kept (a key that one program
+removes can, however, come back from the other's copy). The directory of
+the file must be writable, since the lock and the temporary file go
+there; the lock file, `.config.json.lock` next to `config.json`, stays,
+hidden by its dot (a git repository needs `.*.lock` in its
+`.gitignore`), and it may be written by those who may write the file.
 
 ### Declaring settings {#DeclaringSettings}
 

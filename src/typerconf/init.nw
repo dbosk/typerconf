@@ -483,7 +483,8 @@ However, it has a write back feature that we will discuss in \cref{writeback}.
 So the work in memory is done by the private method [[__set_value]], and 
 [[.set]] wraps it in the write back.
 <<Config methods for get and set>>=
-def set(self, path: str, value: typing.Any, *, prune: bool = False):
+def set(self, path: str, value: typing.Any, *, prune: bool = False,
+        private: bool = False):
   """
   Sets `value` at `path`. Any parts along the path that don't exist will be 
   created.
@@ -1097,10 +1098,14 @@ def test_config_cmd_odd_files(isolated_conf_file, capsys):
 Conversely, we want to write the data to the config file as well.
 We do the same things as above, but open for writing instead.
 <<Config methods for reading from and writing to file>>=
-def write_config(self, conf_file: pathlib.Path = None):
+def write_config(self, conf_file: pathlib.Path = None, *,
+                 private: bool = False):
   """
   Stores the config data (as JSON) in the config file.
   <<[[conf_file]] argument doc>>
+
+  A file that exists keeps its mode and group, unless `private` is true: then 
+  only its owner may read it afterwards, as when it holds a secret.
   """
   <<resolve [[conf_file]] if not given>>
   if isinstance(conf_file, io.IOBase):
@@ -1145,17 +1150,27 @@ We create it with [[tempfile.mkstemp]], which makes the file readable and
 writable only by the creating user~\cite{PythonTempfile}; thus a new config 
 gets mode 0600 whatever the umask.
 A new directory gets mode 0700 for the same reason.
-A file that exists keeps its mode: the temporary file gets it before it 
-replaces the file.
+A file that exists keeps its mode and its group: the temporary file gets 
+them before it replaces the file.
 Version~3.0 made every file it wrote 0600, but a program may keep a config 
 for several users, such as the configuration of a course in a directory 
 that the course's teachers share, and one write by one of them made the 
 file unreadable for the rest.
+The group matters as much as the mode, since the temporary file gets the 
+writer's group, and the group of a shared file is the one it is shared with.
+Only a member of the group may give a file that group, so a writer who is 
+not one leaves the file in their own group, as a directory whose group the 
+system gives new files (its setgid bit) would anyway.
 A mode that someone chose, or a umask gave a file, is therefore no longer 
 changed by a write; [[chmod]] changes it.
-The exception is a secret written to the file because there is no keyring: 
-that makes the file the user's alone before it is written 
-(\cref{SettingSecrets}).
+We copy only the permissions to read, write and execute, not the bits that 
+make a program run as its owner or group, which have no place on a config.
+We copy them only on POSIX systems, where the mode and the group decide who 
+may read the file; we have not tried copying them on Windows.
+The exception is a secret written to the file because there is no keyring 
+([[private]], \cref{SettingSecrets}): then we keep the mode 0600 that the 
+temporary file has from the start, and the file is the writer's alone from 
+the moment it holds the secret.
 Here it's important to use the [[os.makedirs]] (not [[os.mkdir]]) to create 
 the entire hierarchy of parent directories too, if they don't exist; only the 
 last one gets mode 0700, but that is the application's own directory.
@@ -1189,8 +1204,8 @@ fd, tmp_path = tempfile.mkstemp(dir=conf_dir,
                                 prefix=f".{os.path.basename(conf_path)}.",
                                 suffix=".tmp")
 try:
-  if os.path.isfile(conf_path):
-    os.chmod(tmp_path, stat.S_IMODE(os.stat(conf_path).st_mode))
+  if not private and os.path.isfile(conf_path):
+    take_mode_and_group(tmp_path, conf_path)
   with os.fdopen(fd, "w") as conf_file:
     <<write the data from [[self.__data]]>>
     conf_file.flush()
@@ -1200,6 +1215,22 @@ except BaseException:
   with contextlib.suppress(FileNotFoundError):
     os.unlink(tmp_path)
   raise
+@
+
+The group may only be given by a member of it, so a failure there is no 
+error; the mode can always be given, since the temporary file is ours.
+<<helper functions>>=
+def take_mode_and_group(new_file: str, old_file: str):
+  """
+  Gives `new_file` the permissions and, if the user is a member of it, the 
+  group of `old_file`. Does nothing outside POSIX.
+  """
+  if os.name != "posix":
+    return
+  old = os.stat(old_file)
+  with contextlib.suppress(PermissionError):
+    os.chown(new_file, -1, old.st_gid)
+  os.chmod(new_file, stat.S_IMODE(old.st_mode) & 0o777)
 @
 
 A test that forgets to give the program a config file of its own writes the 
@@ -1305,6 +1336,31 @@ def test_write_config_permissions(tmp_path):
   assert stat.S_IMODE(shared_file.stat().st_mode) == 0o664
   assert stat.S_IMODE(own_file.stat().st_mode) == 0o600
   assert json.loads(shared_file.read_text()) == {"course": "DD1310"}
+
+  Config({"token": "s3cret"}).write_config(shared_file, private=True)
+  assert stat.S_IMODE(shared_file.stat().st_mode) == 0o600
+@
+
+The group matters as much as the mode: a file that its group may read is 
+of no use to the group if a write gives it the writer's own group.
+The temporary file gets the writer's group, so the write must give it the 
+group of the file it replaces.
+To test that we need a group that the user is in besides the primary one, 
+which not every machine has.
+<<test functions>>=
+@pytest.mark.skipif(
+  not hasattr(os, "getgroups")
+  or not frozenset(os.getgroups()) - {os.getegid()},
+  reason="the user is in no group but the primary one")
+def test_write_config_keeps_the_group(tmp_path):
+  group = min(frozenset(os.getgroups()) - {os.getegid()})
+  shared_file = tmp_path / "shared.json"
+  shared_file.write_text("{}")
+  os.chown(shared_file, -1, group)
+  shared_file.chmod(0o664)
+  Config({"course": "DD1310"}).write_config(shared_file)
+  assert shared_file.stat().st_gid == group
+  assert stat.S_IMODE(shared_file.stat().st_mode) == 0o664
 <<test imports>>=
 import stat
 @
@@ -1426,6 +1482,8 @@ write back the config to file when it has successfully updated the config.
 If write back is set (see `.__init__` and `.read_config`), a successful set 
 will also update the original config file. The update holds a lock on the 
 file and first merges in what other processes have written since we read it.
+With `private`, only the file's owner may read it afterwards (see 
+`.write_config`).
 @
 
 Writing back is a read-modify-write of the whole file, and several processes 
@@ -1453,7 +1511,7 @@ if not self.__conf_file:
 with config_file_lock(self.__conf_file):
   self.read_config(self.__conf_file)
   self.__set_value(<<[[path]], or what removing it empties>>, value)
-  self.write_config(self.__conf_file)
+  self.write_config(self.__conf_file, private=private)
 @
 A removal with [[prune]] (\cref{ConfigUnset}) finds what it empties only 
 after the file is read again, under the lock: decided on the copy in 
@@ -1486,6 +1544,16 @@ its [[.gitignore]].
 Version~3.0 named it [[config.json.lock]], without the dot; such a file is 
 no longer used and may be removed, but a process of version~3.0 still 
 writing at the same time would not be kept apart from a newer one.
+
+Every writer opens the lock file for writing, so it must be as writable as 
+the config is: otherwise the lock that the first writer creates, under a 
+umask such as 022, keeps everyone else out of a file that they may write.
+So the lock gets the config's permissions to read and write, and those of 
+the owner, which [[filelock]] needs.
+[[filelock]] sets that mode on the lock each time it takes it, whatever the 
+umask, and leaves the mode alone when another user owns the lock (we read 
+its source, from version~3.12 on); a new config, which is the owner's alone, 
+gets a lock that is the owner's alone.
 The lock goes next to the path as given, not next to the target of a 
 symbolic link: the target is often in a dotfiles repository, where a lock 
 file would be clutter.
@@ -1505,7 +1573,17 @@ def config_file_lock(conf_file: str):
   conf_path = os.path.abspath(conf_file)
   os.makedirs(os.path.dirname(conf_path), mode=0o700, exist_ok=True)
   lock_dir, conf_name = os.path.split(conf_path)
-  return filelock.FileLock(os.path.join(lock_dir, f".{conf_name}.lock"))
+  return filelock.FileLock(os.path.join(lock_dir, f".{conf_name}.lock"),
+                           mode=lock_mode(conf_path))
+
+def lock_mode(conf_path: str) -> int:
+  """
+  Returns the mode for the lock of the config file `conf_path`: the 
+  permissions to read and write that the file has, and at least the owner's.
+  """
+  if not os.path.isfile(conf_path):
+    return 0o600
+  return stat.S_IMODE(os.stat(conf_path).st_mode) & 0o666 | 0o600
 @
 
 The lock file stays after the write, so its name must not be in the way: a 
@@ -1517,6 +1595,30 @@ def test_lock_file_is_hidden(tmp_path):
   typerconf.Config(conf_file=str(conf_file)).set("course", "DD1310")
   assert sorted(p.name for p in tmp_path.iterdir()) == \
     [".config.json.lock", "config.json"]
+@
+
+Everyone who writes the file must be able to open the lock, so the lock 
+gets the permissions to read and write that the file has, whatever the 
+umask of the user who created it: the umask that most systems give, 022, 
+would otherwise leave the lock writable by its creator alone.
+A new file, which only its creator may read, gets a lock that only its 
+creator may open.
+<<test functions>>=
+def test_lock_file_is_as_shared_as_the_file(tmp_path):
+  shared_file = tmp_path / "shared.json"
+  shared_file.write_text("{}")
+  shared_file.chmod(0o664)
+  new_file = tmp_path / "new.json"
+  old_umask = os.umask(0o022)
+  try:
+    for conf_file in (shared_file, new_file):
+      typerconf.Config(conf_file=str(conf_file)).set("course", "DD1310")
+  finally:
+    os.umask(old_umask)
+  assert stat.S_IMODE((tmp_path / ".shared.json.lock").stat().st_mode) \
+    == 0o664
+  assert stat.S_IMODE((tmp_path / ".new.json.lock").stat().st_mode) \
+    == 0o600
 @
 
 To test this we need real concurrency, so we start separate Python 
@@ -2756,7 +2858,8 @@ def members(self, conf: "Config" = None) -> typing.List[str]:
   """
   Returns the members the program knows of, then those `conf` holds (by 
   default the default config file), as the parts of their names after the 
-  prefix. Raises `SettingError` if the default file cannot be read.
+  prefix. Raises `ConfigFileError`, a `SettingError`, if the default file 
+  cannot be read.
   """
   if conf is None:
     conf = read_settings_file(default_conf_file())
@@ -3632,8 +3735,8 @@ user never gave.
 So we print the file's message as Click prints its errors and exit with
 status~1, as the [[config]] command does for the same file
 (\cref{ConfigCmdErrors}): the command line is fine, the file is not.
-Giving the option on the command line still works, since then the default is
-not asked for.
+A command then runs only if every option that it reads from the file is 
+given a value on the command line, since only then is no default asked for.
 <<return the keyword arguments for [[typer.Option]]>>=
 return {"help": self.help,
         "default_factory": self.__typer_default,
@@ -4075,21 +4178,12 @@ A secret that goes into the file must be the user's alone, as the warning
 says, but a write keeps the mode of the file it replaces 
 (\cref{ConfigFile}), and a file that a umask made readable by the group 
 would stay so.
-So before writing the secret we take the group's and others' permissions 
-from the file, and the write then keeps that.
-Doing it after the write would leave the secret readable for a moment.
+So the secret is written privately: the new file keeps the mode 0600 that it 
+is created with, and it replaces the old one under the lock.
+Changing the mode of the old file first instead would leave a moment in 
+which another writer could put the old mode back, and would fail on a file 
+that another user owns, which a directory that a group shares may hold.
 <<helper functions>>=
-def keep_from_others(conf_file: typing.Optional[str]):
-  """
-  Makes the existing config file `conf_file` readable and writable by its 
-  owner only, so that a secret can be written to it.
-  """
-  if conf_file is None:
-    return
-  path = os.path.realpath(conf_file)
-  if os.path.isfile(path):
-    os.chmod(path, stat.S_IMODE(os.stat(path).st_mode) & 0o700)
-
 def store_setting(conf: Config, path: str, value: typing.Any,
                   setting: "Setting" = None) -> typing.Optional[str]:
   """
@@ -4104,9 +4198,7 @@ def store_setting(conf: Config, path: str, value: typing.Any,
     if cause is None:
       return None
   entries = own_keyring_entries(conf, path)
-  if setting and setting.secret:
-    keep_from_others(conf.conf_file)
-  conf.set(path, value)
+  conf.set(path, value, private=bool(setting and setting.secret))
   warning = forget_keyring_entries(entries)
   if setting and setting.secret:
     return secret_in_file_warning(cause, path, conf.conf_file,
