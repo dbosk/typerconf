@@ -137,13 +137,18 @@ An empty or blank file is an empty config; a file that is not JSON, holds
 JSON that is not an object, or nests deeper than a hundred levels, is an 
 error that names the file.
 
-The file is written atomically and readable only by its owner, so a failed 
-write leaves the old file intact.
+The file is written atomically, so a failed write leaves the old file 
+intact.
+A new file is readable only by its owner; an existing one keeps its mode, so 
+a file that a group shares stays shared, unless a secret is written to it 
+without a keyring, which makes it the owner's alone.
 Writing back takes a lock and first merges in what other programs have 
 written, so values set by two programs at once are both kept (a key that one 
 program removes can, however, come back from the other's copy).
 The directory of the file must be writable, since the lock and the temporary 
-file go there.
+file go there; the lock file, \verb|.config.json.lock| next to 
+\verb|config.json|, stays, hidden by its dot (a git repository needs 
+\verb|.*.lock| in its \verb|.gitignore|).
 
 \subsubsection{Declaring settings}\label{DeclaringSettings}
 
@@ -311,6 +316,13 @@ of its own:
 def ask(max_read: Annotated[int, typer.Option(**MAX_READ.opt_kwargs())]):
   ...
 \end{minted}
+A value in the file or the variable that the setting cannot use is a usage 
+error of that option (exit status~2).
+A default file that cannot be read is not the option's fault: the command 
+prints the file's error and exits with status~1, and a program that reads 
+settings itself can tell it apart, as \verb|config.ConfigFileError|, a kind 
+of \verb|config.SettingError|.
+
 With \verb|argparse|, the option's value is \verb|None| when it is not 
 given, and \verb|resolve| looks up the rest:
 \begin{minted}{python}

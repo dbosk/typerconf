@@ -18,6 +18,7 @@ import math
 import os
 import pathlib
 import re
+import stat
 import sys
 import tempfile
 import typer
@@ -1141,10 +1142,20 @@ it was.
 The temporary file must be in the same directory, since a rename cannot move 
 a file to another file system.
 We create it with [[tempfile.mkstemp]], which makes the file readable and 
-writable only by the creating user~\cite{PythonTempfile}; thus the config 
-gets mode 0600 whatever the umask, even when it replaces an existing file 
-that was readable by others.
+writable only by the creating user~\cite{PythonTempfile}; thus a new config 
+gets mode 0600 whatever the umask.
 A new directory gets mode 0700 for the same reason.
+A file that exists keeps its mode: the temporary file gets it before it 
+replaces the file.
+Version~3.0 made every file it wrote 0600, but a program may keep a config 
+for several users, such as the configuration of a course in a directory 
+that the course's teachers share, and one write by one of them made the 
+file unreadable for the rest.
+A mode that someone chose, or a umask gave a file, is therefore no longer 
+changed by a write; [[chmod]] changes it.
+The exception is a secret written to the file because there is no keyring: 
+that makes the file the user's alone before it is written 
+(\cref{SettingSecrets}).
 Here it's important to use the [[os.makedirs]] (not [[os.mkdir]]) to create 
 the entire hierarchy of parent directories too, if they don't exist; only the 
 last one gets mode 0700, but that is the application's own directory.
@@ -1178,6 +1189,8 @@ fd, tmp_path = tempfile.mkstemp(dir=conf_dir,
                                 prefix=f".{os.path.basename(conf_path)}.",
                                 suffix=".tmp")
 try:
+  if os.path.isfile(conf_path):
+    os.chmod(tmp_path, stat.S_IMODE(os.stat(conf_path).st_mode))
   with os.fdopen(fd, "w") as conf_file:
     <<write the data from [[self.__data]]>>
     conf_file.flush()
@@ -1266,27 +1279,32 @@ def test_write_config():
     conf.write_config(conf_file)
 @
 
-The permissions must not depend on the umask.
+The permissions of a new file must not depend on the umask, and those of 
+an existing file must not change.
 We set the umask that made version~2 write group-readable files, and check 
-both a new file in a new directory and an existing file that was readable 
-by others.
+a new file in a new directory, an existing file that its group may read and 
+write, and one that only its owner may.
 <<test functions>>=
 def test_write_config_permissions(tmp_path):
   new_file = tmp_path / "new" / "config.json"
-  old_file = tmp_path / "old.json"
-  old_file.write_text("{}")
-  old_file.chmod(0o664)
+  shared_file = tmp_path / "shared.json"
+  own_file = tmp_path / "own.json"
+  for old_file, mode in ((shared_file, 0o664), (own_file, 0o600)):
+    old_file.write_text("{}")
+    old_file.chmod(mode)
 
   old_umask = os.umask(0o002)
   try:
-    Config({"token": "secret"}).write_config(new_file)
-    Config({"token": "secret"}).write_config(old_file)
+    for conf_file in (new_file, shared_file, own_file):
+      Config({"course": "DD1310"}).write_config(conf_file)
   finally:
     os.umask(old_umask)
 
   assert stat.S_IMODE(new_file.stat().st_mode) == 0o600
   assert stat.S_IMODE(new_file.parent.stat().st_mode) == 0o700
-  assert stat.S_IMODE(old_file.stat().st_mode) == 0o600
+  assert stat.S_IMODE(shared_file.stat().st_mode) == 0o664
+  assert stat.S_IMODE(own_file.stat().st_mode) == 0o600
+  assert json.loads(shared_file.read_text()) == {"course": "DD1310"}
 <<test imports>>=
 import stat
 @
@@ -1454,9 +1472,20 @@ precisely to work on all of them.
 The price of the lock and the merge is that every write back reads the file, 
 takes a lock and syncs to disk; a program that sets many values in a loop 
 should set them without write back and call [[.write_config]] once.
-The lock is a separate file next to the config, [[config.json.lock]], since 
+The lock is a separate file next to the config, [[.config.json.lock]], since 
 the config file itself is replaced on every write and a lock on it would be 
 lost with the old file.
+It must be next to the file, not in a directory of the user's own, since 
+several users may write the same file, and only a lock in one place keeps 
+them apart.
+[[filelock]] leaves the lock file when it releases the lock (on Unix, its 
+release unlocks and closes the file but does not remove it), so the name 
+starts with a dot, which hides it from listings.
+A [[git]] repository still lists it as untracked, until [[.*.lock]] is in 
+its [[.gitignore]].
+Version~3.0 named it [[config.json.lock]], without the dot; such a file is 
+no longer used and may be removed, but a process of version~3.0 still 
+writing at the same time would not be kept apart from a newer one.
 The lock goes next to the path as given, not next to the target of a 
 symbolic link: the target is often in a dotfiles repository, where a lock 
 file would be clutter.
@@ -1475,7 +1504,19 @@ def config_file_lock(conf_file: str):
   refuse_real_config_in_tests(conf_file)
   conf_path = os.path.abspath(conf_file)
   os.makedirs(os.path.dirname(conf_path), mode=0o700, exist_ok=True)
-  return filelock.FileLock(f"{conf_path}.lock")
+  lock_dir, conf_name = os.path.split(conf_path)
+  return filelock.FileLock(os.path.join(lock_dir, f".{conf_name}.lock"))
+@
+
+The lock file stays after the write, so its name must not be in the way: a 
+setting written to a shared course directory leaves a hidden file, not one 
+that every listing shows.
+<<test functions>>=
+def test_lock_file_is_hidden(tmp_path):
+  conf_file = tmp_path / "config.json"
+  typerconf.Config(conf_file=str(conf_file)).set("course", "DD1310")
+  assert sorted(p.name for p in tmp_path.iterdir()) == \
+    [".config.json.lock", "config.json"]
 @
 
 To test this we need real concurrency, so we start separate Python 
@@ -1890,21 +1931,33 @@ errors already; the [[config]] command reads its own and reports them as
 failures (\cref{ConfigCmdErrors}).
 A family reads the default file for its members too 
 ([[SettingFamily.members]] below), so both reads go through one function.
-An [[OSError]], such as a file the user cannot read, becomes a 
-[[SettingError]] too, which is not an [[OSError]]: a program that reads a 
+An [[OSError]], such as a file the user cannot read, becomes a
+[[SettingError]] too, which is not an [[OSError]]: a program that reads a
 setting expects the errors of a setting, not of the file system.
+
+The error is a [[ConfigFileError]], a kind of [[SettingError]], so that a
+program that catches [[SettingError]] still catches it, while one that must
+tell a broken file from a bad value can.
+An option is one that must: a bad value is the option's, but a broken file
+is no option's fault (\cref{SettingOptions}).
+<<classes>>=
+class ConfigFileError(SettingError):
+  """
+  The default config file cannot be read, so none of its settings can be
+  used. The message is the file's error, which names the file.
+  """
 <<helper functions>>=
 def read_settings_file(conf_file: str) -> "Config":
   """
-  Returns the config in `conf_file`, the default config file, read now for 
-  reading settings. Raises `SettingError`, with the file's error, which names 
-  the file, if it cannot be read.
+  Returns the config in `conf_file`, the default config file, read now for
+  reading settings. Raises `ConfigFileError`, with the file's error, which
+  names the file, if it cannot be read.
   """
   conf = Config()
   try:
     conf.read_config(conf_file)
   except (ValueError, OSError) as err:
-    raise SettingError(str(err)) from None
+    raise ConfigFileError(str(err)) from None
   return conf
 <<return the value in [[conf]] if it has one>>=
 if conf is None:
@@ -3568,9 +3621,19 @@ The callback also gets the default, the value we gave Typer from the
 setting, which is parsed already, so we pass it on as it is.
 Typer tells where the value came from when the callback takes the context 
 and the parameter.
-An error in either place, a bad value in the file, or a file that cannot be 
-read or is not valid JSON, becomes Typer's [[BadParameter]]: a usage error 
-naming the option, with exit status~2, rather than a traceback.
+An error in either place, or a bad value in the file, becomes Typer's
+[[BadParameter]]: a usage error naming the option, with exit status~2, rather
+than a traceback.
+A file that cannot be read or is not valid JSON ([[ConfigFileError]]) is
+not: Click would put the name of the first option whose default it asked
+for in front of the message, and that option is no more at fault than any
+other; a program with many options from the file would blame an option the
+user never gave.
+So we print the file's message as Click prints its errors and exit with
+status~1, as the [[config]] command does for the same file
+(\cref{ConfigCmdErrors}): the command line is fine, the file is not.
+Giving the option on the command line still works, since then the default is
+not asked for.
 <<return the keyword arguments for [[typer.Option]]>>=
 return {"help": self.help,
         "default_factory": self.__typer_default,
@@ -3580,6 +3643,9 @@ return {"help": self.help,
 def __typer_default(self):
   try:
     return self.get()
+  except ConfigFileError as err:
+    print(f"Error: {err}", file=sys.stderr)
+    raise typer.Exit(1)
   except (ValueError, OSError) as err:
     raise typer.BadParameter(str(err))
 
@@ -3656,8 +3722,11 @@ def test_setting_option_typer(isolated_conf_file, monkeypatch):
 
   isolated_conf_file.write_text("not JSON")
   result = runner.invoke(cli, [])
-  assert result.exit_code == 2
-  assert "could not be decoded" in words(result.stderr)
+  assert result.exit_code == 1
+  assert words(result.stderr).startswith(
+    f"Error: Config file {isolated_conf_file} could not be decoded")
+  assert "--n" not in result.stderr
+  assert runner.invoke(cli, ["--n", "1"]).output == "n = 1\n"
 @
 
 The tests of options share a setting whose default counts its calls, and 
@@ -4001,7 +4070,26 @@ its remarks on stderr and a library logs them.
 A value that replaces a mark, or an object that holds marks, would leave 
 their entries in the keyring, where nothing would find them again, so we 
 remove those entries, once the file is written.
+
+A secret that goes into the file must be the user's alone, as the warning 
+says, but a write keeps the mode of the file it replaces 
+(\cref{ConfigFile}), and a file that a umask made readable by the group 
+would stay so.
+So before writing the secret we take the group's and others' permissions 
+from the file, and the write then keeps that.
+Doing it after the write would leave the secret readable for a moment.
 <<helper functions>>=
+def keep_from_others(conf_file: typing.Optional[str]):
+  """
+  Makes the existing config file `conf_file` readable and writable by its 
+  owner only, so that a secret can be written to it.
+  """
+  if conf_file is None:
+    return
+  path = os.path.realpath(conf_file)
+  if os.path.isfile(path):
+    os.chmod(path, stat.S_IMODE(os.stat(path).st_mode) & 0o700)
+
 def store_setting(conf: Config, path: str, value: typing.Any,
                   setting: "Setting" = None) -> typing.Optional[str]:
   """
@@ -4016,6 +4104,8 @@ def store_setting(conf: Config, path: str, value: typing.Any,
     if cause is None:
       return None
   entries = own_keyring_entries(conf, path)
+  if setting and setting.secret:
+    keep_from_others(conf.conf_file)
   conf.set(path, value)
   warning = forget_keyring_entries(entries)
   if setting and setting.secret:
@@ -4218,10 +4308,15 @@ def test_setting_secret_in_the_file(isolated_conf_file, isolated_keyring):
 
 Without a keyring the secret is stored in the file, which only the user may 
 read, and a warning says so and what to do instead.
+The file exists already and its group may read it, so the test also shows 
+that a secret makes it the user's alone, although a write keeps the mode of 
+the file it replaces.
 <<test functions>>=
 def test_setting_secret_without_keyring(isolated_conf_file, caplog):
   keyring.set_keyring(keyring.backends.fail.Keyring())
   token = Settings().setting("token", secret=True, env="TYPERCONF_TEST_T")
+  isolated_conf_file.write_text("{}")
+  isolated_conf_file.chmod(0o664)
   old_umask = os.umask(0o002)
   try:
     with caplog.at_level(logging.WARNING):
