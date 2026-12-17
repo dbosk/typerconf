@@ -272,8 +272,35 @@ tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
 `tui.keys`. Completing a path offers the declared settings with what
 they mean, which shells such as `zsh` show next to them; a family is
 offered as its prefix, `tui.keys.`, and its members once the prefix is
-typed. A value set with `--set` for a declared setting is converted and
-checked before anything is written, and stored as its type:
+typed.
+
+A setting whose values the program knows can complete them after `-s`,
+as in `config cursor.shape -s b` and a TAB:
+
+``` python
+FONT = config.setting("font", complete=installed_fonts,
+                      help="the font of the terminal")
+SHAPE = config.setting("cursor.shape", complete=lambda typed: [
+  "block", "ibeam", "underline"])
+```
+
+The function gets what the user has typed of the value and returns the
+values to offer, each a string or a tuple of a value and what it means;
+only those that start with the typed text are offered, so a short list
+can be returned whole. A family's function completes all its members. A
+function that fails offers nothing, so test it in the program's tests; a
+list given instead of a function is refused when the setting is
+declared. In bash, a value with spaces, quotes or other characters of
+the shell is completed with them escaped,
+`Bitstream\ Vera\ Sans\ Mono\ 10`. When several values share a prefix
+with such a character in it, start with a quote, `-s "Bit`: bash then
+completes them step by step and closes the quote, while after an escaped
+character it completes no further. The same goes for a value with `:` or
+`=`, `Mono:size=10`, where bash breaks its words. When nothing is
+offered, bash completes a file name instead.
+
+A value set with `--set` for a declared setting is converted and checked
+before anything is written, and stored as its type:
 `config max_read -s 5` stores the number 5. Paths that are not declared
 still store strings. With `config.add_config_cmd(cli, strict=True)`, the
 command also refuses to set a path that is not declared, and suggests

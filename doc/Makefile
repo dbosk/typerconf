@@ -6,6 +6,7 @@ TEX_PYTHONTEX=	yes
 PYTHONTEXFLAGS=	--interpreter "python:poetry run python3"
 
 typerconf.pdf: ../src/typerconf/init.tex
+../src/typerconf/init.tex: ../src/typerconf/init.nw
 typerconf.pdf: ../src/typerconf
 
 typerconf.pdf: typerconf.tex overview.tex usage.tex
