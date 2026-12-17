@@ -272,8 +272,30 @@ tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
 `tui.keys`. Completing a path offers the declared settings with what
 they mean, which shells such as `zsh` show next to them; a family is
 offered as its prefix, `tui.keys.`, and its members once the prefix is
-typed. A value set with `--set` for a declared setting is converted and
-checked before anything is written, and stored as its type:
+typed.
+
+A setting whose values the program knows can complete them after `-s`,
+as in `config cursor.shape -s b` and a TAB:
+
+``` python
+FONT = config.setting("font", complete=installed_fonts,
+                      help="the font of the terminal")
+SHAPE = config.setting("cursor.shape", complete=lambda typed: [
+  "block", "ibeam", "underline"])
+```
+
+The function gets what the user has typed of the value and returns the
+values to offer, each a string or a pair of a value and what it means;
+only those that start with the typed text are offered, so a short list
+can be returned whole. A family's function completes all its members,
+and a function that fails offers nothing. In bash, a value with spaces
+is completed with its spaces escaped, `Bitstream\ Vera\ Sans\ Mono\ 10`.
+When several values share a prefix with a space in it, start with a
+quote, `-s "Bit`: bash then completes them step by step and closes the
+quote, while after an escaped space it completes no further.
+
+A value set with `--set` for a declared setting is converted and checked
+before anything is written, and stored as its type:
 `config max_read -s 5` stores the number 5. Paths that are not declared
 still store strings. With `config.add_config_cmd(cli, strict=True)`, the
 command also refuses to set a path that is not declared, and suggests

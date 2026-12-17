@@ -18,6 +18,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -1900,6 +1901,7 @@ class Setting:
                default: typing.Any = None,
                validate: typing.Callable = None,
                redact: typing.Callable = None,
+               complete: typing.Callable = None,
                help: str = "",
                secret: bool = False,
                family: "SettingFamily" = None):
@@ -1916,6 +1918,7 @@ class Setting:
     self.validate = validate
     self.secret = secret
     self.redact = redact or (hide_secret if secret else None)
+    self.complete = complete
     self.__help = help
     self.family = family
     self.__overrides = family.overrides if family else {}
@@ -1936,6 +1939,9 @@ class Setting:
   type that the setting does not accept;
 - `redact`, a function that returns the text to show for a value, e.g. a 
   proxy URL without its password;
+- `complete`, a function that gets the text the user has typed of a value 
+  and returns the values to offer, each a string or a pair of a value and 
+  what it means, when the shell completes `config PATH -s`;
 - `help`, what the setting means, in a line, or a function without 
   arguments that returns it;
 - `secret`, whether the value goes in the keyring rather than the file, 
@@ -2779,13 +2785,14 @@ class SettingFamily:
                defaults=None,
                member_help=None,
                redact: typing.Callable = None,
+               complete: typing.Callable = None,
                secret: bool = False,
                help: str = ""):
     """
     Declares the family of settings below `prefix`.
 
-    - `type`, `redact`, `secret` and `help` are those of every member (see 
-      `Setting`);
+    - `type`, `redact`, `complete`, `secret` and `help` are those of every 
+      member (see `Setting`);
     - `validate(name, value, conf)` raises `ValueError` for a value that the 
       member `name` does not accept, given the config `conf` (which may be 
       None) to compare it with the other members;
@@ -2803,6 +2810,7 @@ class SettingFamily:
     self.defaults = defaults
     self.member_help = member_help
     self.redact = redact
+    self.complete = complete
     self.secret = secret
     self.help = help
     self.overrides = {}
@@ -2820,6 +2828,7 @@ class SettingFamily:
     return Setting(f"{self.name}.{member}", type=self.type,
                    default=lambda: self.default_of(member),
                    redact=self.redact,
+                   complete=self.complete,
                    help=lambda: self.help_of(member) or self.help,
                    secret=self.secret,
                    family=self)
@@ -6233,7 +6242,8 @@ Then we must add the parameters.
 The default values are the special Typer objects that specify how the command 
 and options should behave.
 We can autocomplete the path since we can predict the possible values.
-The same cannot be said of the value to store, that can be arbitrary.
+The value to store can be anything, so only a setting that knows its 
+values can complete them (\cref{CompleteValue}).
 The completion must offer the paths of the file the command works on, so it 
 is a closure over [[conf_path]], like [[config_cmd]] itself; a callback that 
 always read the default file would complete from another program's file, or 
@@ -6265,8 +6275,13 @@ A program that wants typed values declares the setting
 for a declared setting the command converts the value to it 
 (\cref{ConfigSettings}).
 <<definitions for [[config_cmd]]>>=
+def complete_config_value(ctx: typer.Context, incomplete: str):
+  return complete_command_value(command_line_path(ctx), incomplete,
+                                declared_settings())
+
 value_arg = typer.Option("-s", "--set",
-                         help=<<[[config]] value arg doc>>)
+                         help=<<[[config]] value arg doc>>,
+                         autocompletion=complete_config_value)
 <<[[config]] value arg doc>>=
 "Values to store, as strings, or as the type of a declared setting. "
 "More than one value makes a list. "
@@ -6821,6 +6836,243 @@ def complete_path_callback(initial_path: str):
   return complete_command_path(initial_path)
 @
 
+
+\subsection{Autocompleting the value}\label{CompleteValue}
+
+The value to store is the user's, so in general we cannot complete it.
+But a program often knows the values a setting can take: a terminal knows 
+the fonts that are installed and the shapes its cursor can have, and a user 
+who must look up the exact name of a font, \enquote{Bitstream Vera Sans Mono 
+10}, is helped by being offered it.
+So a setting may have a function that completes its values 
+(\cref{SettingClass}), which a family's members share 
+(\cref{SettingFamily}), and [[-s]] completes from the setting at the path 
+on the command line.
+
+The function gets the text the user has typed of the value, so that it need 
+not compute values that cannot match it, and returns the values to offer.
+Typer itself offers only those that start with the text 
+([[typer/core.py]] in Typer~0.26), so a function with a short list may 
+return all of it.
+Values may be pairs of a value and what it means, as the paths are 
+(\cref{CompletePath}), which shells such as zsh show.
+A value that is no string, the [[8]] of a font size, is offered as text, 
+since that is what the user types.
+The function is the program's and it runs while the user is typing, so, as 
+for a file that cannot be read when completing the path, a function that 
+fails offers nothing rather than a traceback in the middle of the command 
+line.
+The same holds for importing the module that declares the setting, which 
+[[find]] does if the module is pending (\cref{SettingRegistry}); that 
+imports the one module, not every pending one.
+<<helper functions>>=
+def complete_command_value(path: str, incomplete: str,
+                           settings: "Settings" = None) -> list:
+  """
+  Returns the values that the setting at `path` in `settings` offers for 
+  `incomplete`, each text or a pair of text and what it means, written as 
+  the shell that completes them needs them. Returns none if no setting at 
+  `path` offers values, or if the setting's function fails.
+  """
+  try:
+    declared = settings.find(path) if settings and path else None
+    values = list(declared.complete(incomplete)) \
+      if declared and declared.complete else []
+  except Exception:
+    return []
+  values = [(str(value[0]), value[1]) if isinstance(value, tuple)
+            else str(value) for value in values]
+  <<write the [[values]] as the shell needs them>>
+  return values
+@
+
+The path comes before [[-s]], as in [[config cursor.shape -s b]].
+When the shell completes the value of an option, Click in Typer~0.26 
+leaves the arguments before it unparsed, so the path is the first of the 
+context's remaining arguments, [[ctx.args]], not in [[ctx.params]].
+We take it from [[ctx.params]] if a later version parses it.
+A value typed before the path has no setting to complete from: we offer 
+nothing.
+<<helper functions>>=
+def command_line_path(ctx: typer.Context) -> str:
+  """
+  Returns the path on the command line of `config` that the shell is 
+  completing, or "" if there is none yet.
+  """
+  return ctx.params.get("path") or (ctx.args[0] if ctx.args else "")
+@
+
+\paragraph{Values with spaces in bash}
+Typer's script for bash reads the values one per line and bash inserts each 
+as it is: [[Bitstream Vera Sans Mono 10]] would become five words on the 
+command line, five values, which [[-s]] stores as a list.
+So for bash we escape the characters that the shell would split or expand 
+with a backslash, as bash does itself for file names, and the command line 
+gets [[Bitstream\ Vera\ Sans\ Mono\ 10]].
+We keep unescaped the characters that Python's [[shlex.quote]] leaves 
+unquoted.
+
+Escaping is wrong inside a quote: after [[-s "Bit]] the backslashes would 
+be part of the value.
+There, bash completes the plain value and closes the quote.
+Typer joins the words of the command line in [[COMP_WORDS]] as bash gives 
+them, with the user's quotes, so the user has opened a quote if the words 
+end inside one, which Python's [[shlex]] reports as \enquote{No closing 
+quotation}.
+Typer runs the completion with [[_PROG_COMPLETE=complete_bash]], where 
+[[PROG]] is the program's name, which we do not know; so we look for any 
+variable of that form with that value.
+For other shells we leave the values as they are: we have tested the 
+completion in bash only.
+<<write the [[values]] as the shell needs them>>=
+if completing_unquoted_bash_word():
+  values = [(escape_for_bash(value[0]), value[1])
+            if isinstance(value, tuple) else escape_for_bash(value)
+            for value in values]
+<<helper functions>>=
+def completing_unquoted_bash_word() -> bool:
+  """
+  Returns True if bash is completing a word in which the user has not 
+  opened a quote.
+  """
+  if "complete_bash" not in [value for name, value in os.environ.items()
+                             if name.endswith("_COMPLETE")]:
+    return False
+  try:
+    shlex.split(os.environ.get("COMP_WORDS", ""))
+  except ValueError as err:
+    return str(err) != "No closing quotation"
+  return True
+
+def escape_for_bash(value: str) -> str:
+  """
+  Returns `value` with a backslash before each character that bash would 
+  split or expand.
+  """
+  return re.sub(r"([^\w@%+=:,./-])", r"\\\1", value)
+@
+
+There is a limit we cannot remove from here.
+Typer compares the values with the text the user has typed as the shell 
+gives it, without the backslashes.
+Once that text has an escaped space, [[Bitstream\ Vera\ S]] after bash 
+completed what two fonts have in common, an escaped value never starts with 
+it, and Typer drops every value.
+So a value with spaces completes best from an opened quote, [[-s "Bit]], 
+where every step works; the documentation says so.
+
+Let's verify that [[-s]] completes from the setting at the path, a family's 
+member from its family, and that a path that declares nothing, or no path, 
+gets nothing.
+We ask Typer for the completions as bash does, through the variables that 
+Typer's script for bash sets, and get the lines that the script reads.
+<<test functions>>=
+def test_completion_of_values():
+  setting("cursor.shape",
+          complete=lambda incomplete: ["block", "ibeam", "underline"])
+  setting_family("keys", complete=lambda incomplete: ["q", "ctrl+q"])
+  setting("font.size", type=int, complete=lambda incomplete: [8, 10])
+  setting("email")
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  assert bash_completions(cli, ["cursor.shape", "-s", "b"]) == ["block"]
+  assert bash_completions(cli, ["cursor.shape", "-s", "x", "-s", "i"]) == \
+    ["ibeam"]
+  assert bash_completions(cli, ["keys.quit", "--set", ""]) == ["q", "ctrl+q"]
+  assert bash_completions(cli, ["font.size", "-s", ""]) == ["8", "10"]
+  assert bash_completions(cli, ["email", "-s", ""]) == []
+  assert bash_completions(cli, ["nowhere", "-s", ""]) == []
+  assert bash_completions(cli, ["-s", "b"]) == []
+
+def bash_completions(cli, words):
+  result = CliRunner().invoke(cli, [], prog_name="prog", env={
+    "_PROG_COMPLETE": "complete_bash",
+    "COMP_WORDS": "\n".join(["prog"] + words),
+    "COMP_CWORD": str(len(words)),
+  })
+  assert result.exit_code == 0, result.output
+  return [line for line in result.output.splitlines() if line]
+@
+
+The function gets what the user has typed, so that it can leave out what 
+cannot match, and a function that fails offers nothing, without a traceback 
+on the user's command line.
+<<test functions>>=
+def test_completion_of_values_gets_the_typed_text():
+  typed = []
+  def complete(incomplete):
+    typed.append(incomplete)
+    return ["block"]
+  setting("cursor.shape", complete=complete)
+  setting("broken", complete=lambda incomplete: 1 / 0)
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  assert bash_completions(cli, ["cursor.shape", "-s", "bl"]) == ["block"]
+  assert typed == ["bl"]
+  assert bash_completions(cli, ["broken", "-s", ""]) == []
+@
+
+A value with spaces is escaped for bash, unless the user has opened a quote, 
+and other shells get it as it is, with what it means.
+A backslash that the user has typed before a space is no quote: [[shlex]] 
+reports it otherwise, and the value is escaped.
+<<test functions>>=
+def test_completion_of_values_with_spaces():
+  setting("font", complete=lambda incomplete: [
+    ("Bitstream Vera Sans Mono 10", "a monospace font"), "Monospace 9"])
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  assert bash_completions(cli, ["font", "-s", "Bit"]) == \
+    [r"Bitstream\ Vera\ Sans\ Mono\ 10"]
+  assert bash_completions(cli, ["font", "-s", '"Bit']) == \
+    ["Bitstream Vera Sans Mono 10"]
+  assert bash_completions(cli, ["font", "-s", "'Mono"]) == ["Monospace 9"]
+  assert bash_completions(cli, ["font", "-s", "Bitstream\\"]) == \
+    [r"Bitstream\ Vera\ Sans\ Mono\ 10"]
+  result = CliRunner().invoke(cli, [], prog_name="prog", env={
+    "_PROG_COMPLETE": "complete_zsh",
+    "_TYPER_COMPLETE_ARGS": "prog font -s Bit",
+  })
+  assert '"Bitstream Vera Sans Mono 10":"a monospace font"' in result.output
+@
+
+The tests above give Typer the variables that its script for bash would set.
+The script itself is part of the completion too: bash splits what it reads 
+into the values it offers.
+So we also run the script in bash, on a program of the test's own, and read 
+the values bash would offer, [[COMPREPLY]].
+How bash's line editor inserts them we checked by hand, in a terminal.
+<<test functions>>=
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_completion_of_values_in_bash(tmp_path):
+  program = tmp_path / "prog"
+  program.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""
+    import typer, typerconf
+    typerconf.setting("font", complete=lambda incomplete: [
+      "Bitstream Vera Sans Mono 10", "Bitstream Vera Serif 12"])
+    cli = typer.Typer()
+    typerconf.add_config_cmd(cli)
+    cli()
+  """))
+  program.chmod(0o755)
+  def complete(*words):
+    script = ('source <(prog --show-completion bash) && '
+              'COMP_WORDS=(prog "$@") && COMP_CWORD=$# && '
+              '_prog_completion prog && printf "%s\\n" "${COMPREPLY[@]}"')
+    result = subprocess.run(
+      ["bash", "--norc", "--noprofile", "-c", script, "bash", *words],
+      capture_output=True, text=True,
+      env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"))
+    assert result.returncode == 0, result.stderr
+    return [line for line in result.stdout.splitlines() if line]
+  assert complete("font", "-s", "Bit") == [
+    r"Bitstream\ Vera\ Sans\ Mono\ 10", r"Bitstream\ Vera\ Serif\ 12"]
+  assert complete("font", "-s", '"Bitstream Vera Sa') == \
+    ["Bitstream Vera Sans Mono 10"]
+<<test imports>>=
+import shutil
+import textwrap
+@
 
 \subsection{Printing the config}
 
