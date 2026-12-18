@@ -256,16 +256,16 @@ tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
 \verb|scholar config tui.keys --settings| lists only the settings at or 
 under \verb|tui.keys|.
 Printing a declared setting that the file lacks still fails with status~1, 
-since the file has no value, but says what the program reads instead:
+since the file has no value, but says what the setting reads instead:
 \begin{minted}{text}
-$ scholar config user_agent
-config: user_agent is not set in the file; user_agent = scholar/1.29 (default)
+$ scholar config tui.keys.keep
+config: tui.keys.keep is not set in the file; tui.keys.keep = s (default)
 $ scholar config proxy
 config: proxy is not set (SCHOLAR_PROXY or HTTPS_PROXY, or proxy in the file)
 \end{minted}
-A path with declared settings under it, \verb|tui.keys| say, points to 
-\verb|--settings|, and only a path that declares nothing is 
-\enquote{no such key}.
+A path with declared settings under it and nothing stored there points to 
+\verb|config PATH --settings|; a path that declares nothing, or an old name 
+of a renamed setting, is \enquote{no such key}.
 Completing a path offers the declared settings with what they mean, which 
 shells such as \verb|zsh| show next to them; a family is offered as its 
 prefix, \verb|tui.keys.|, and its members once the prefix is typed.

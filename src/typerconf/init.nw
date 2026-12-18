@@ -5213,19 +5213,23 @@ it all the same, from its default or the environment, and \enquote{no such
 key} would tell the user that the program has no such setting.
 The command still fails, with status~1, since the file has no value to 
 print and a script that reads the file must see that, but it says that the 
-setting is not set in the file and what the program reads instead, in the 
-line of [[--settings]] (\cref{ConfigSettings}).
+setting is not set in the file and what the setting reads instead from its 
+other sources, in the line of [[--settings]] (\cref{ConfigSettings}).
 A setting that has no value anywhere gets that line alone, which already 
 says it is not set and where to set it.
-A path with declared settings under it, [[colors]] for [[colors.foreground]] 
-or a family's prefix, points to their listing instead, which shows them all.
-Only a path that declares nothing is a missing key.
+A path with declared settings under it and nothing stored there, 
+[[colors]] for [[colors.foreground]] or a family's prefix, points to their 
+listing instead, which shows them all; with something stored under it, the 
+command prints that, as before.
+The rest is a missing key: a path that declares nothing, and an old name of 
+a renamed setting (\cref{SettingRenames}), which the program reads only in 
+place of the new name and which the user should no longer set.
 <<exit with what the program reads at [[path]] instead>>=
 if declared:
   config_error(unset_setting_message(declared, conf))
 if declares_at(declared_settings(), path):
-  config_error(f"{path} is not set in the file; "
-               "--settings lists the settings declared under it")
+  config_error(f"{path} is not set in the file; config {path} --settings "
+               "lists the settings declared under it")
 config_error(f"no such key: {path}")
 <<helper functions>>=
 def unset_setting_message(setting: Setting, conf: Config) -> str:
@@ -5240,7 +5244,7 @@ def unset_setting_message(setting: Setting, conf: Config) -> str:
 @
 
 Let's verify each case, through both commands, with the value of an 
-environment variable too.
+environment variable too, and for a command with a registry of its own.
 <<test functions>>=
 def test_config_cmd_unset_setting(isolated_conf_file, capsys, monkeypatch):
   isolated_conf_file.write_text(json.dumps({"scrollback": 500}))
@@ -5251,7 +5255,10 @@ def test_config_cmd_unset_setting(isolated_conf_file, capsys, monkeypatch):
   setting("email", env="TYPERCONF_TEST_EMAIL")
   setting("colors.foreground", default="white")
   setting_family("tui.keys", defaults={"keep": "s"})
-  listing = "--settings lists the settings declared under it"
+  renamed("old.font", "font")
+  def listing(path):
+    return (f"config: {path} is not set in the file; "
+            f"config {path} --settings lists the settings declared under it\n")
   for run in config_cmd_runners(capsys):
     assert run(["font"]) == (1, "config: font is not set in the file; "
                                 "font = Bitstream Vera Sans Mono 10 "
@@ -5262,13 +5269,24 @@ def test_config_cmd_unset_setting(isolated_conf_file, capsys, monkeypatch):
     assert run(["tui.keys.keep"]) == \
       (1, "config: tui.keys.keep is not set in the file; "
           "tui.keys.keep = s (default)\n")
-    assert run(["colors"]) == \
-      (1, f"config: colors is not set in the file; {listing}\n")
-    assert run(["tui.keys"]) == \
-      (1, f"config: tui.keys is not set in the file; {listing}\n")
+    assert run(["colors"]) == (1, listing("colors"))
+    assert run(["tui.keys"]) == (1, listing("tui.keys"))
     assert run(["no.such.thing"]) == \
       (1, "config: no such key: no.such.thing\n")
+    assert run(["old.font"]) == (1, "config: no such key: old.font\n")
     assert run(["scrollback"]) == (0, "")
+  own = Settings()
+  own.setting("theme.name", default="dark")
+  for run in config_cmd_runners(capsys, settings=own):
+    assert run(["theme.name"]) == \
+      (1, "config: theme.name is not set in the file; "
+          "theme.name = dark (default)\n")
+    assert run(["theme"]) == (1, listing("theme"))
+    assert run(["font"]) == (1, "config: no such key: font\n")
+    assert run(["colors"]) == (1, "config: no such key: colors\n")
+  isolated_conf_file.write_text(json.dumps({"colors": {"background": "x"}}))
+  for run in config_cmd_runners(capsys, out=True):
+    assert run(["colors"]) == (0, "colors.background = x\n", "")
   monkeypatch.setenv("TYPERCONF_TEST_FONT", "Mono 9")
   for run in config_cmd_runners(capsys):
     assert run(["font"]) == (1, "config: font is not set in the file; "
@@ -5650,10 +5668,9 @@ def setting_line(setting: Setting, conf: Config) -> str:
   return f"{setting.name} = {shown} (from {source})"
 @
 
-A value is shown as its declaration redacts it, say a proxy without its 
-password, since a user may paste the listing into a bug report.
-Other values are shown as JSON, except strings, which are shown as they 
-are, like [[config]] shows them.
+The line for a setting that has no value anywhere is a function of its own, 
+since printing a setting that the file lacks compares with it 
+(\cref{ConfigCmdErrors}).
 <<helper functions>>=
 def unset_line(setting: Setting) -> str:
   """
@@ -5667,6 +5684,10 @@ def unset_line(setting: Setting) -> str:
   return f"{setting.name} is not set ({places})"
 @
 
+A value is shown as its declaration redacts it, say a proxy without its 
+password, since a user may paste the listing into a bug report.
+Other values are shown as JSON, except strings, which are shown as they 
+are, like [[config]] shows them.
 <<helper functions>>=
 def shown_value(setting: Setting, value: typing.Any) -> str:
   """
