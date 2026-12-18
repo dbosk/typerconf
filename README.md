@@ -269,10 +269,22 @@ tui.keys.quit = x (from tui.keys.quit in /home/user/.config/scholar/config.json)
 ```
 
 `scholar config tui.keys --settings` lists only the settings at or under
-`tui.keys`. Completing a path offers the declared settings with what
-they mean, which shells such as `zsh` show next to them; a family is
-offered as its prefix, `tui.keys.`, and its members once the prefix is
-typed.
+`tui.keys`. Printing a declared setting that the file lacks still fails
+with status 1, since the file has no value, but says what the program
+reads instead:
+
+``` text
+$ scholar config user_agent
+config: user_agent is not set in the file; user_agent = scholar/1.29 (default)
+$ scholar config proxy
+config: proxy is not set (SCHOLAR_PROXY or HTTPS_PROXY, or proxy in the file)
+```
+
+A path with declared settings under it, `tui.keys` say, points to
+`--settings`, and only a path that declares nothing is "no such key".
+Completing a path offers the declared settings with what they mean,
+which shells such as `zsh` show next to them; a family is offered as its
+prefix, `tui.keys.`, and its members once the prefix is typed.
 
 A setting whose values the program knows can complete them after `-s`,
 as in `config cursor.shape -s b` and a TAB:
