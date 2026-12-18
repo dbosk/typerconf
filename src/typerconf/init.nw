@@ -2130,8 +2130,9 @@ needs the default by itself, so it is a method of its own.
 def default_value(self) -> typing.Any:
   """
   Returns the default of the setting, calling it if it is a function, 
-  converted to the setting's type, or None if there is none. A program that catches `SettingError` from `.get` can 
-  fall back to it.
+  converted to the setting's type, or None if there is none. A program that 
+  catches `SettingError` from `.get` can fall back to it. Raises 
+  `SettingError` if the default cannot be converted or the function fails.
   """
   <<call the default function, if the default is one>>
   if default is None:
@@ -2149,12 +2150,17 @@ wrong type: we raise a [[SettingError]] that names the setting and keeps
 the function's exception, by its kind too, since the message of some, a 
 [[KeyError]] say, is only the missing key.
 We catch every exception, as for a redact function, since we cannot know 
-what a program's function raises; a [[SettingError]] it raises itself 
-already says what is wrong.
+what a program's function raises, with two kinds of exceptions let through.
+A [[SettingError]] it raises itself already says what is wrong, and may be 
+one that readers treat apart, a file that cannot be read 
+([[ConfigFileError]]) say.
+And Typer ends a program with [[typer.Exit]] and [[typer.Abort]], the 
+latter when the user interrupts a prompt; they are [[RuntimeError]]s, so we 
+would otherwise catch them and carry on, against the user's will.
 <<call the default function, if the default is one>>=
 try:
   default = self.default() if callable(self.default) else self.default
-except SettingError:
+except (SettingError, typer.Exit, typer.Abort):
   raise
 except Exception as err:
   raise SettingError(f"the default of {self.name} cannot be computed: "
@@ -2227,13 +2233,11 @@ def test_setting_get_or_default(isolated_conf_file, caplog):
     'the default of b must be an integer, not "seven"; it is ignored']
 @
 
-A default function is the program's code, and it may fail when it runs, on 
-an optional package that is missing say.
-That is a default that cannot be used, like one of the wrong type, so 
-reading the setting gives a [[SettingError]] naming it, [[get_or_default]] 
-warns and goes on, and the [[config]] command reports it in one line, 
-whether it prints the setting or lists them all, not as a traceback 
-(issue~47).
+Let's verify that a failing default function gives the [[SettingError]] 
+when the setting is read, the warning from [[get_or_default]], and one line 
+from the command, whether it prints the setting or lists them all; that a 
+[[SettingError]] the function raises itself keeps its message; and that 
+Typer's way of ending the program, from a prompt say, ends it.
 <<test functions>>=
 def test_setting_default_function_fails(isolated_conf_file, caplog,
                                         capsys):
@@ -2254,48 +2258,17 @@ def test_setting_default_function_fails(isolated_conf_file, caplog,
     code, out, err = run(["--settings"])
     assert (code, err) == (0, "")
     assert f"broken cannot be used: {cannot}\n" in out
-@
 
-A family's functions are the program's too: the one that names its members 
-and the one that maps them to their defaults.
-When either fails, the family cannot say which members it has, which is a 
-[[SettingError]] from [[members]], as for a file that cannot be read, and a 
-member's default cannot be computed.
-A [[KeyError]] from them must not pass for a missing key in the command.
-The command lists the family as one line saying so, completes none of its 
-members, and still sets a member, whose own check runs as usual.
-<<test functions>>=
-def test_family_functions_fail(isolated_conf_file, capsys):
-  isolated_conf_file.write_text("{}")
-  keys = setting_family("keys", defaults=lambda: {}["keep"],
-                        validate=lambda name, value, conf: None)
-  setting_family("mods", names=lambda: 1 / 0)
-  with pytest.raises(SettingError, match="the members of keys cannot be "
-                                         "computed: KeyError: 'keep'"):
-    keys.members()
-  with pytest.raises(SettingError, match="the default of keys.quit cannot "
-                                         "be computed: KeyError: 'keep'"):
-    keys["quit"].get()
-  for run in config_cmd_runners(capsys, out=True):
-    isolated_conf_file.write_text("{}")
-    code, out, err = run(["keys.quit"])
-    assert (code, err) == (1, "config: keys.quit is not set in the file; "
-                              "keys.quit cannot be used: the default of "
-                              "keys.quit cannot be computed: KeyError: "
-                              "'keep'\n")
-    code, out, err = run(["--settings"])
-    assert (code, err) == (0, "")
-    assert out.splitlines()[1:] == [
-      "keys.<...> cannot be used: the members of keys cannot be computed: "
-      "KeyError: 'keep'",
-      "mods.<...> cannot be used: the members of mods cannot be computed: "
-      "ZeroDivisionError: division by zero"]
-    assert run(["keys.quit", "-s", "q"]) == (0, "", "")
-  isolated_conf_file.write_text("{}")
-  cli = typer.Typer()
-  add_config_cmd(cli)
-  assert completions(cli, "keys.") == []
-  assert completions(cli, "mods.") == []
+  def own_error():
+    raise ConfigFileError("Config file x could not be decoded")
+  own = setting("own", default=own_error)
+  with pytest.raises(ConfigFileError, match="^Config file x could not"):
+    own.get()
+  for ending in (typer.Abort, typer.Exit):
+    def ends():
+      raise ending()
+    with pytest.raises(ending):
+      setting(f"ends{ending.__name__}", default=ends).get_or_default()
 @
 
 A file that cannot be read is a value that cannot be used too: none of the
@@ -2314,7 +2287,7 @@ def test_setting_get_or_default_with_a_file_that_cannot_be_read(
   registry = Settings()
   n = registry.setting("n", type=int, default=7)
   m = registry.setting("m", type=int, default=8)
-  keys = registry.setting_family("keys", names=["a"])
+  keys = registry.setting_family("keys", names=lambda: ["a"])
   for text, words in (('{"n": ', "could not be decoded"),
                       ("[1, 2]", "must hold a JSON object, not a list")):
     isolated_conf_file.write_text(text)
@@ -2898,6 +2871,7 @@ class SettingFamily:
     """
     check_setting_type(type)
     check_setting_complete(complete)
+    check_family_names(names)
     self.name = prefix
     self.type = type
     self.validate = validate
@@ -2969,18 +2943,19 @@ A program needs them all to read a family, such as scholar's keymap,
 The functions that name the members and map them to their defaults are the 
 program's, and one that fails leaves the family unable to say which members 
 it has: that is a [[SettingError]], as a default function that fails is for 
-a setting (\cref{SettingClass}).
+a setting, and the same exceptions pass through (\cref{SettingClass}).
 <<[[SettingFamily]] methods>>=
 def known_members(self) -> typing.List[str]:
   """
   Returns the members the program knows of: those `names` returns, then 
-  those that have defaults.
+  those that have defaults. Raises `SettingError` if the family's functions 
+  fail.
   """
   try:
     members = list(self.names()) if self.names else []
     members += [member for member in family_mapping(self.defaults)
                 if member not in members]
-  except SettingError:
+  except (SettingError, typer.Exit, typer.Abort):
     raise
   except Exception as err:
     raise SettingError(f"the members of {self.name} cannot be computed: "
@@ -2992,7 +2967,7 @@ def members(self, conf: "Config" = None) -> typing.List[str]:
   Returns the members the program knows of, then those `conf` holds (by 
   default the default config file), as the parts of their names after the 
   prefix. Raises `ConfigFileError`, a `SettingError`, if the default file 
-  cannot be read.
+  cannot be read, and `SettingError` if the family's functions fail.
   """
   if conf is None:
     conf = read_settings_file(default_conf_file())
@@ -3040,6 +3015,76 @@ def keyring_mark_around(conf: "Config", path: str) -> typing.Optional[str]:
     except KeyError:
       return None
   return None
+@
+
+A list of members given where the function belongs would fail only when the 
+members are first asked for, so the declaration refuses it, as it refuses 
+such a list of completions (\cref{CompleteValue}).
+<<helper functions>>=
+def check_family_names(names):
+  """
+  Raises TypeError unless `names` is None or can be called.
+  """
+  if names is not None and not callable(names):
+    raise TypeError("names must be a function that returns the members, "
+                    f"not {names!r}")
+@
+
+Let's verify that a family whose functions fail says so, from [[members]] 
+and from a member's default, keeping the function's own [[SettingError]] 
+and Typer's way of ending the program as they are.
+The command reports the member in one line, lists the family as one line 
+when the listing covers it, completes none of its members, and still sets a 
+member, whose own check runs as usual.
+<<test functions>>=
+def test_family_functions_fail(isolated_conf_file, capsys):
+  keys = setting_family("keys", defaults=lambda: {}["keep"],
+                        validate=lambda name, value, conf: None)
+  setting_family("mods", names=lambda: 1 / 0)
+  setting("other", default="o")
+  with pytest.raises(SettingError, match="the members of keys cannot be "
+                                         "computed: KeyError: 'keep'"):
+    keys.members()
+  with pytest.raises(SettingError, match="the default of keys.quit cannot "
+                                         "be computed: KeyError: 'keep'"):
+    keys["quit"].get()
+  keys_line = ("keys.<...> cannot be used: the members of keys cannot be "
+               "computed: KeyError: 'keep'")
+  for run in config_cmd_runners(capsys, out=True):
+    isolated_conf_file.write_text("{}")
+    code, out, err = run(["keys.quit"])
+    assert (code, err) == (1, "config: keys.quit is not set in the file; "
+                              "keys.quit cannot be used: the default of "
+                              "keys.quit cannot be computed: KeyError: "
+                              "'keep'\n")
+    code, out, err = run(["--settings"])
+    assert (code, err) == (0, "")
+    assert out.splitlines()[1:] == [
+      keys_line,
+      "mods.<...> cannot be used: the members of mods cannot be computed: "
+      "ZeroDivisionError: division by zero",
+      "other = o (default)"]
+    assert run(["keys.quit", "--settings"])[1].splitlines()[1:] == \
+      [keys_line]
+    assert run(["other", "--settings"])[1].splitlines()[1:] == \
+      ["other = o (default)"]
+    assert run(["keys.quit", "-s", "q"]) == (0, "", "")
+  isolated_conf_file.write_text("{}")
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  assert completions(cli, "keys.") == []
+  assert completions(cli, "mods.") == []
+
+  def own_error():
+    raise SettingError("own message")
+  with pytest.raises(SettingError, match="^own message$"):
+    setting_family("own", names=own_error).members()
+  def ends():
+    raise typer.Abort()
+  with pytest.raises(typer.Abort):
+    setting_family("ends", names=ends).members()
+  with pytest.raises(TypeError):
+    setting_family("listed", names=["a"])
 @
 
 Let's verify a family one and three levels below its prefix, and that its 
