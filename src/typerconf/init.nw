@@ -1937,7 +1937,8 @@ class Setting:
 - `default`, the value when neither `env` nor the file has one, or a 
   function without arguments that returns it, called only when needed;
 - `validate`, a function that raises `ValueError` for a value of the right 
-  type that the setting does not accept;
+  type that the setting does not accept; its message is shown, also when 
+  the setting redacts its values;
 - `redact`, a function that returns the text to show for a value, e.g. a 
   proxy URL without its password;
 - `complete`, a function that gets the text the user has typed of a value 
@@ -2488,8 +2489,10 @@ def check(self, value: typing.Any, conf: "Config" = None):
 
 A check refuses a value by raising [[ValueError]] with a message for the 
 user, which we keep, also for a setting that redacts its values: the 
-program wrote it, as scholar's check of a proxy says that the file must not 
-hold its password.
+program wrote it, and can word it so that it does not show the value, as 
+scholar's check of a proxy names the proxy without its password.
+So a check of a setting that redacts its values must not let Python's own 
+[[ValueError]]s through, such as [[int]]'s, since they quote the value.
 Any other exception means that the check itself failed, on a lookup that 
 finds nothing say, which is the program's error.
 Then the value cannot be used, since it could not be checked, so we refuse 
@@ -2497,8 +2500,8 @@ it as well, naming the exception, and every reader reports it as a value
 that cannot be used: [[get]] raises a [[SettingError]], [[get_or_default]] 
 falls back on the default, and the command reports it in one line.
 Its message may quote the value, as a [[KeyError]] does, so for a setting 
-that redacts its values we name only its kind, as we do for a type 
-function.
+that redacts its values we name only its kind and leave its message out, 
+as we do for a type function.
 The same exceptions pass through as for a default (\cref{SettingClass}).
 <<refuse the value if the check fails>>=
 except (ValueError, typer.Exit, typer.Abort):
@@ -2547,10 +2550,11 @@ def test_validate_function_fails(isolated_conf_file, caplog, capsys):
     assert run(["v", "-s", "2"]) == \
       (2, "", "config: v: the value cannot be checked: KeyError: 'y'\n")
     assert run(["vk.a", "-u"]) == (0, "", "")
-  def ends(value):
-    raise typer.Abort()
-  with pytest.raises(typer.Abort):
-    setting("ends", validate=ends).parse("x")
+  for ending in (typer.Abort, typer.Exit):
+    def ends(value):
+      raise ending()
+    with pytest.raises(ending):
+      setting(f"ends{ending.__name__}", validate=ends).parse("x")
 @
 
 To expose the file a config writes back to, [[Config]] gets a read-only 
@@ -2983,7 +2987,7 @@ class SettingFamily:
     self.redact = redact
     self.complete = complete
     self.secret = secret
-    self.help = help
+    self.__help = help
     self.overrides = {}
     self.renames = []
 
@@ -3014,12 +3018,21 @@ mapping may need an expensive import, as scholar's TUI does.
 So the member gets functions that look up the mappings, rather than their 
 values.
 A member without help of its own has the family's.
-A mapping of the meanings that fails gives the text that a failing help 
-function gives (\cref{SettingClass}).
+The family's help may be a function too, as a setting's may.
+It, and a mapping of the meanings, gives the text that a failing help 
+function gives when it fails (\cref{SettingClass}).
 <<[[SettingFamily]] methods>>=
 def default_of(self, member: str) -> typing.Any:
   """Returns the default of `member`, or None if it has none."""
   return family_mapping(self.defaults).get(member)
+
+@property
+def help(self) -> str:
+  """
+  What the members mean, in a line, or a text saying that it cannot be 
+  computed if the help is a function that fails.
+  """
+  return help_text(self.__help)
 
 def help_of(self, member: str) -> str:
   """
@@ -3065,16 +3078,21 @@ def test_help_function_fails(isolated_conf_file, capsys):
   add_config_cmd(cli)
   assert dict(completion_items(cli, "h"))["h"] == failing
   assert dict(completion_items(cli, "hk."))["hk.a"] == no_meaning
-  def ends():
-    raise typer.Abort()
-  with pytest.raises(typer.Abort):
-    setting("ends", help=ends).help
+  for ending in (typer.Abort, typer.Exit):
+    def ends():
+      raise ending()
+    with pytest.raises(ending):
+      setting(f"ends{ending.__name__}", help=ends).help
+    with pytest.raises(ending):
+      setting_family(f"endsk{ending.__name__}",
+                     member_help=ends).help_of("a")
   def own_error():
     raise SettingError("own message")
   assert setting("own", help=own_error).help == \
     "(the help cannot be computed: SettingError: own message)"
-  with pytest.raises(typer.Abort):
-    setting_family("endsk", member_help=ends).help_of("a")
+  fh = setting_family("fh", names=lambda: ["a"], help=lambda: 1 / 0)
+  assert fh.help == fh["a"].help == failing
+  assert setting_family("fk", help=lambda: "keys")["a"].help == "keys"
 @
 
 The members a family knows of are those that the program names, then those 
