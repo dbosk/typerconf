@@ -2133,10 +2133,32 @@ def default_value(self) -> typing.Any:
   converted to the setting's type, or None if there is none. A program that catches `SettingError` from `.get` can 
   fall back to it.
   """
-  default = self.default() if callable(self.default) else self.default
+  <<call the default function, if the default is one>>
   if default is None:
     return None
   return self.convert(default, f"the default of {self.name}")
+@
+
+A default function is the program's, and it may fail when it runs, on a 
+missing optional package say.
+Its exception would reach readers that expect a [[SettingError]], or none 
+at all from [[get_or_default]], and end in a traceback in the [[config]] 
+command.
+So a failing function is a default that cannot be used, like one of the 
+wrong type: we raise a [[SettingError]] that names the setting and keeps 
+the function's exception, by its kind too, since the message of some, a 
+[[KeyError]] say, is only the missing key.
+We catch every exception, as for a redact function, since we cannot know 
+what a program's function raises; a [[SettingError]] it raises itself 
+already says what is wrong.
+<<call the default function, if the default is one>>=
+try:
+  default = self.default() if callable(self.default) else self.default
+except SettingError:
+  raise
+except Exception as err:
+  raise SettingError(f"the default of {self.name} cannot be computed: "
+                     f"{type(err).__name__}: {err}") from err
 @
 
 A setting read deep inside a program, in a request or while it builds its 
@@ -2203,6 +2225,77 @@ def test_setting_get_or_default(isolated_conf_file, caplog):
     assert bad_default.get_or_default() is None
   assert caplog.messages == [
     'the default of b must be an integer, not "seven"; it is ignored']
+@
+
+A default function is the program's code, and it may fail when it runs, on 
+an optional package that is missing say.
+That is a default that cannot be used, like one of the wrong type, so 
+reading the setting gives a [[SettingError]] naming it, [[get_or_default]] 
+warns and goes on, and the [[config]] command reports it in one line, 
+whether it prints the setting or lists them all, not as a traceback 
+(issue~47).
+<<test functions>>=
+def test_setting_default_function_fails(isolated_conf_file, caplog,
+                                        capsys):
+  isolated_conf_file.write_text("{}")
+  broken = setting("broken", default=lambda: 1 / 0)
+  cannot = "the default of broken cannot be computed: " \
+           "ZeroDivisionError: division by zero"
+  with pytest.raises(SettingError) as error:
+    broken.get()
+  assert str(error.value) == cannot
+  with caplog.at_level(logging.WARNING):
+    assert broken.get_or_default() is None
+  assert caplog.messages == [f"{cannot}; it is ignored"]
+  for run in config_cmd_runners(capsys, out=True):
+    assert run(["broken"]) == (1, "", "config: broken is not set in the "
+                                      f"file; broken cannot be used: "
+                                      f"{cannot}\n")
+    code, out, err = run(["--settings"])
+    assert (code, err) == (0, "")
+    assert f"broken cannot be used: {cannot}\n" in out
+@
+
+A family's functions are the program's too: the one that names its members 
+and the one that maps them to their defaults.
+When either fails, the family cannot say which members it has, which is a 
+[[SettingError]] from [[members]], as for a file that cannot be read, and a 
+member's default cannot be computed.
+A [[KeyError]] from them must not pass for a missing key in the command.
+The command lists the family as one line saying so, completes none of its 
+members, and still sets a member, whose own check runs as usual.
+<<test functions>>=
+def test_family_functions_fail(isolated_conf_file, capsys):
+  isolated_conf_file.write_text("{}")
+  keys = setting_family("keys", defaults=lambda: {}["keep"],
+                        validate=lambda name, value, conf: None)
+  setting_family("mods", names=lambda: 1 / 0)
+  with pytest.raises(SettingError, match="the members of keys cannot be "
+                                         "computed: KeyError: 'keep'"):
+    keys.members()
+  with pytest.raises(SettingError, match="the default of keys.quit cannot "
+                                         "be computed: KeyError: 'keep'"):
+    keys["quit"].get()
+  for run in config_cmd_runners(capsys, out=True):
+    isolated_conf_file.write_text("{}")
+    code, out, err = run(["keys.quit"])
+    assert (code, err) == (1, "config: keys.quit is not set in the file; "
+                              "keys.quit cannot be used: the default of "
+                              "keys.quit cannot be computed: KeyError: "
+                              "'keep'\n")
+    code, out, err = run(["--settings"])
+    assert (code, err) == (0, "")
+    assert out.splitlines()[1:] == [
+      "keys.<...> cannot be used: the members of keys cannot be computed: "
+      "KeyError: 'keep'",
+      "mods.<...> cannot be used: the members of mods cannot be computed: "
+      "ZeroDivisionError: division by zero"]
+    assert run(["keys.quit", "-s", "q"]) == (0, "", "")
+  isolated_conf_file.write_text("{}")
+  cli = typer.Typer()
+  add_config_cmd(cli)
+  assert completions(cli, "keys.") == []
+  assert completions(cli, "mods.") == []
 @
 
 A file that cannot be read is a value that cannot be used too: none of the
@@ -2873,15 +2966,25 @@ that hold them, while the mark of a secret is a value
 (\cref{SettingSecrets}).
 A program needs them all to read a family, such as scholar's keymap, 
 [[{m: KEYS[m].get() for m in KEYS.members()}]], so this is a method.
+The functions that name the members and map them to their defaults are the 
+program's, and one that fails leaves the family unable to say which members 
+it has: that is a [[SettingError]], as a default function that fails is for 
+a setting (\cref{SettingClass}).
 <<[[SettingFamily]] methods>>=
 def known_members(self) -> typing.List[str]:
   """
   Returns the members the program knows of: those `names` returns, then 
   those that have defaults.
   """
-  members = list(self.names()) if self.names else []
-  members += [member for member in family_mapping(self.defaults)
-              if member not in members]
+  try:
+    members = list(self.names()) if self.names else []
+    members += [member for member in family_mapping(self.defaults)
+                if member not in members]
+  except SettingError:
+    raise
+  except Exception as err:
+    raise SettingError(f"the members of {self.name} cannot be computed: "
+                       f"{type(err).__name__}: {err}") from err
   return members
 
 def members(self, conf: "Config" = None) -> typing.List[str]:
@@ -5611,6 +5714,8 @@ The first line names the file, since that is where the user changes a
 setting; the rest are one or two lines per setting.
 A family shows the members that the program knows of and those that the 
 file holds, followed by the meaning they share.
+A family whose functions fail to say which members it has is one line with 
+the error instead (\cref{SettingFamily}), when the listing covers it.
 <<helper functions>>=
 def print_settings(registry: "Settings", conf: Config, path: str = ""):
   """
@@ -5732,8 +5837,13 @@ member, and the shared one opens the family instead, on a line of its own,
 so that the two kinds cannot be confused.
 <<print the members of the family [[item]]>>=
 own_help = item.member_help is not None
-members = [registry.find(f"{item.name}.{name}")
-           for name in item.members(conf)]
+try:
+  names = item.members(conf)
+except SettingError as err:
+  if is_at_or_under(item.name, path) or is_at_or_under(path, item.name):
+    print(f"{item.name}.<...> cannot be used: {err}")
+  continue
+members = [registry.find(f"{item.name}.{name}") for name in names]
 members = [member for member in members
            if member.family is item and is_at_or_under(member.name, path)]
 if not members:
@@ -6263,6 +6373,8 @@ say, is read through that one, as the program would read it.
 The warning is true whenever it is given, since it compares two readings, 
 so we need not leave out the member that was changed: a value that was set 
 passed its check, and one that was removed reads as its default.
+A family that cannot say which members it has (\cref{SettingFamily}) has 
+none to check.
 <<helper functions>>=
 def usable_family_members(registry: "Settings", conf: Config,
                           path: str) -> typing.List[str]:
@@ -6276,7 +6388,11 @@ def usable_family_members(registry: "Settings", conf: Config,
   if family is None or family.validate is None:
     return []
   usable = []
-  for name in family.members(conf):
+  try:
+    names = family.members(conf)
+  except SettingError:
+    return []
+  for name in names:
     member = registry.find(f"{family.name}.{name}")
     try:
       member.get(conf)
@@ -6814,13 +6930,17 @@ go, and once the user has typed it, the members the program knows of.
 Asking for the members only then matters, since the program's functions 
 that know them may be expensive, as scholar's imports its TUI, and the 
 shell completes on every TAB.
+A family whose functions fail offers no members; the listing shows why.
 <<add the declared names that start with [[initial_path]] to [[paths]]>>=
 for declared in settings.names() if settings else []:
   names = [declared]
   if declared.endswith(".") and initial_path.startswith(declared):
     family = settings.find_family(declared[:-1])
-    names = [f"{declared}{member}"
-             for member in (family.known_members() if family else [])]
+    try:
+      names = [f"{declared}{member}"
+               for member in (family.known_members() if family else [])]
+    except SettingError:
+      names = []
   paths += [name for name in names
             if name.startswith(initial_path) and name not in paths]
 @
