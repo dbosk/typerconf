@@ -163,6 +163,50 @@ hidden by its dot (a git repository needs `.*.lock` in its
 when the lock is made; after `chmod` on the file, change or remove the
 lock too.
 
+### Choosing the config file on the command line
+
+A program can have several config files, for instance one per project
+and a global one, and let the command line of `config` say which one it
+means. Then `conf_path` is a function that returns the file, and its
+parameters, declared as for any `typer` command, become arguments and
+options of the `config` command:
+
+``` python
+def conf_for(
+    project: Annotated[str, typer.Argument(autocompletion=project_names)],
+    use_global: Annotated[bool, typer.Option("--global/--local")] = False):
+  if use_global:
+    return GLOBAL_FILE
+  if project not in project_names():
+    raise ValueError(f"no such project: {project}")
+  return project_dir(project) / "config.json"
+
+config.add_config_cmd(cli, conf_for)
+```
+
+``` bash
+  prog config web url --set https://...
+  prog config web --global editor
+```
+
+The arguments come before the path, and completing the path offers what
+is in the chosen file. The function is called when the command runs, and
+also when the shell completes a path, so it should be quick and print
+nothing. It should raise `ValueError` for a file that the user cannot
+mean, whose message the command shows, since a file that doesn't exist
+is an empty config, which `--set` creates. If it returns
+`None`{.python}, the command uses the default file.
+
+With a parameter `ctx: typer.Context`{.python}, the function can use the
+options of the program, such as a `--profile` given before `config`, as
+`ctx.parent.params["profile"]`{.python}.
+
+The function cannot have an argument that is optional or takes any
+number of words, since it would take the word meant for the path, nor a
+parameter or an option that the command already has, such as `path` or
+`-s`. Both are errors when the command is added. With `argparse`, the
+function cannot have any parameters.
+
 ### Declaring settings {#DeclaringSettings}
 
 The `config` command shows what the file holds. To tell users which
@@ -359,7 +403,7 @@ declare theirs after the command is added; `settings=` gives it a
 registry of its own (`config.Settings()`). The settings read the default
 config file (see above), so a program whose settings are in another file
 chooses it with `config.set_conf_file`: the `conf_path` of
-`add_config_cmd` changes only the file of the command.
+`add_config_cmd`, a function too, changes only the file of the command.
 
 A command-line option can fall back to a setting, so its help text,
 environment variable and default are written once. With `typer`, the
