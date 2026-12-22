@@ -199,13 +199,17 @@ is an empty config, which `--set` creates. If it returns
 
 With a parameter `ctx: typer.Context`{.python}, the function can use the
 options of the program, such as a `--profile` given before `config`, as
-`ctx.parent.params["profile"]`{.python}.
+`ctx.parent.params["profile"]`{.python}. The values there are as `typer`
+parsed them, before the last conversions, so an `Enum` may be its
+string. Don't use `ctx.obj`: it is not set when the shell completes,
+since the program's callback doesn't run then.
 
-The function cannot have an argument that is optional or takes any
-number of words, since it would take the word meant for the path, nor a
-parameter or an option that the command already has, such as `path` or
-`-s`. Both are errors when the command is added. With `argparse`, the
-function cannot have any parameters.
+The function cannot have an argument that can be left out, because of a
+default or an environment variable, or that takes any number of words,
+since it would take the word meant for the path, nor a parameter or an
+option that the command already has, such as `path` or `-s`. Both are
+errors when the command is added. With `argparse`, the function cannot
+have any parameters.
 
 ### Declaring settings {#DeclaringSettings}
 
