@@ -153,6 +153,54 @@ file go there; the lock file, \verb|.config.json.lock| next to
 who may write the file when the lock is made; after \verb|chmod| on the 
 file, change or remove the lock too.
 
+\subsubsection{Choosing the config file on the command line}
+
+A program can have several config files, for instance one per project and a 
+global one, and let the command line of \verb|config| say which one it 
+means.
+Then \verb|conf_path| is a function that returns the file, and its 
+parameters, declared as for any \texttt{typer} command, become arguments and 
+options of the \verb|config| command:
+\begin{minted}{python}
+def conf_for(
+    project: Annotated[str, typer.Argument(autocompletion=project_names)],
+    use_global: Annotated[bool, typer.Option("--global/--local")] = False):
+  if use_global:
+    return GLOBAL_FILE
+  if project not in project_names():
+    raise ValueError(f"no such project: {project}")
+  return project_dir(project) / "config.json"
+
+config.add_config_cmd(cli, conf_for)
+\end{minted}
+\begin{minted}{bash}
+  prog config web url --set https://...
+  prog config web --global editor
+\end{minted}
+The arguments come before the path, and completing the path offers what is in 
+the chosen file.
+The function is called when the command runs, and also when the shell 
+completes a path, so it should be quick and print nothing.
+It should raise \verb|ValueError| for a file that the user cannot mean, whose 
+message the command shows, since a file that doesn't exist is an empty 
+config, which \verb|--set| creates.
+If it returns \mintinline{python}{None}, the command uses the default file.
+
+With a parameter \mintinline{python}{ctx: typer.Context}, the function can use 
+the options of the program, such as a \verb|--profile| given before 
+\verb|config|, as \mintinline{python}{ctx.parent.params["profile"]}.
+The values there are as \texttt{typer} parsed them, before the last 
+conversions, so an \verb|Enum| may be its string.
+Don't use \verb|ctx.obj|: it is not set when the shell completes, since the 
+program's callback doesn't run then.
+
+The function cannot have an argument that can be left out, because of a 
+default or an environment variable, or that takes any number of words, since 
+it would take the word meant for the path, nor a parameter or an option that 
+the command already has, such as \verb|path| or \verb|-s|.
+Both are errors when the command is added.
+With \texttt{argparse}, the function cannot have any parameters.
+
 \subsubsection{Declaring settings}\label{DeclaringSettings}
 
 The \verb|config| command shows what the file holds.
@@ -343,8 +391,8 @@ theirs after the command is added; \verb|settings=| gives it a registry of
 its own (\verb|config.Settings()|).
 The settings read the default config file (see above), so a program whose 
 settings are in another file chooses it with \verb|config.set_conf_file|: 
-the \verb|conf_path| of \verb|add_config_cmd| changes only the file of the 
-command.
+the \verb|conf_path| of \verb|add_config_cmd|, a function too, changes only 
+the file of the command.
 
 A command-line option can fall back to a setting, so its help text, 
 environment variable and default are written once.

@@ -10,7 +10,9 @@ import builtins
 import contextlib
 import difflib
 import filelock
+import functools
 import importlib
+import inspect
 import io
 import json
 import logging
@@ -67,14 +69,14 @@ This also allows us to use the same function for both [[typer]] and
 [[argparse]].
 <<helper functions>>=
 def add_config_cmd(cli: typing.Union[typer.Typer, argparse._SubParsersAction],
-                   conf_path: str = None, *,
+                   conf_path: ConfPath = None, *,
                    settings: "Settings" = None, strict: bool = False):
   """
   Add config command to a command-line interface `cli`.
 
   `cli` can be either a Typer instance or an argparse subparser.
 
-  If `conf_path` is not None, use that file instead of the default.
+  <<[[conf_path]] doc>>
 
   <<[[settings]] and [[strict]] doc>>
   """
@@ -5294,12 +5296,12 @@ With [[--unset]] we remove the entry at the path instead
 
 We'll start with the Typer version.
 <<helper functions>>=
-def add_config_typer(cli: typer.Typer, conf_path: str = None, *,
+def add_config_typer(cli: typer.Typer, conf_path: ConfPath = None, *,
                      settings: "Settings" = None, strict: bool = False):
   """
   Add config command to Typer instance `cli`.
 
-  If `conf_path` is not None, use that file instead of the default.
+  <<[[conf_path]] doc>>
 
   <<[[settings]] and [[strict]] doc>>
   """
@@ -5314,12 +5316,12 @@ This should be a function similar to [[add_config_typer]], but we use
 [[subparsers]] instead of [[cli]].
 <<helper functions>>=
 def add_config_argparse(subparsers: argparse._SubParsersAction,
-                        conf_path: str = None, *,
+                        conf_path: ConfPath = None, *,
                         settings: "Settings" = None, strict: bool = False):
   """
   Adds the config command to the `parser` instance.
 
-  If `conf_path` is not None, use that file instead of the default.
+  <<[[conf_path]] doc>>
 
   <<[[settings]] and [[strict]] doc>>
   """
@@ -5329,6 +5331,19 @@ def add_config_argparse(subparsers: argparse._SubParsersAction,
 
 The command works on [[conf_path]], or on the default config file if 
 [[conf_path]] is [[None]] (as [[.read_config]] resolves it).
+A program with several config files, one per project say, can give a function 
+instead, which chooses the file when the command runs; what it needs to know 
+to choose becomes parameters of the command (\cref{ConfigFileFunction}).
+<<[[conf_path]] doc>>=
+If `conf_path` is not None, use that file instead of the default. It may be 
+a function that returns the file to use, or `None` for the default file; it 
+is called when the command runs. Under Typer, the parameters of the function 
+become arguments and options of the command, before its own; under argparse, 
+the function cannot have any.
+<<constants>>=
+ConfPath = typing.Union[str, os.PathLike, typing.Callable, None]
+@
+
 It reads the file when the command runs, not when it is added to [[cli]].
 Adding happens when the program's CLI module is imported, which is too early 
 for the program to choose its file with [[set_conf_file]] or 
@@ -5344,24 +5359,29 @@ so the value was silently lost.
 Now the caller decides: the command reports the error 
 (\cref{ConfigCmdErrors}), the completion offers nothing.
 <<helper functions>>=
-def load_command_config(conf_path: str = None) -> Config:
+def load_command_config(conf_path: ConfPath = None) -> Config:
   """
   Returns the config that the config command works on, with write back: read 
-  from `conf_path`, or from the default config file if `conf_path` is None.
+  from `conf_path`, or from the default config file if `conf_path` is None. If 
+  `conf_path` is a function, it is called without arguments for the file.
 
   Raises the errors of `Config.read_config`, e.g. ValueError for a file that 
-  is not valid JSON.
+  is not valid JSON, and those of `chosen_conf_path`.
   """
   conf = Config()
-  conf.read_config(conf_path, writeback=True)
+  conf.read_config(chosen_conf_path(conf_path), writeback=True)
   return conf
 @
 
 Now we can construct the function that will do the actual work.
+Its first parameter is not for the command line: it is the file to work on, 
+which whoever calls the function has settled, since only the caller knows 
+what the user gave for choosing it.
 <<define [[config_cmd]] function>>=
 <<definitions for [[config_cmd]]>>
 
-def config_cmd(path: Annotated[str, path_arg] = "",
+def config_cmd(conf_path: ConfPath,
+               path: Annotated[str, path_arg] = "",
                values: Annotated[typing.List[str], value_arg] = [],
                unset: Annotated[bool, unset_opt] = False,
                list_settings: Annotated[bool, settings_opt] = False):
@@ -5442,6 +5462,7 @@ its own refusals (\cref{ConfigUnset}).
 Reading the file fails when it is not valid JSON, when part of its path is a 
 file, or when we may not read it.
 The messages of those exceptions already name the file.
+Choosing the file can fail too (\cref{ConfigFileFunction}).
 <<load [[conf]] or exit with an error>>=
 try:
   conf = load_command_config(conf_path)
@@ -6649,15 +6670,17 @@ def test_config_cmd_strict(isolated_conf_file, capsys):
 
 Now we want to use this function as the command for the [[config]] subcommand.
 For the Typer instance, we normally add a command by adding a decorator to a 
-command, but we do the following.
+command, but [[config_cmd]] has a parameter that is not for the command line, 
+and [[conf_path]] may have some that are, so we let [[config_command]] make 
+the function that Typer needs (\cref{ConfigFileFunction}).
 <<define config subcommand as part of [[cli]]>>=
-# decorator hack to reuse config_cmd
-cli.command(name="config")(config_cmd)
+cli.command(name="config")(config_command(config_cmd, conf_path))
 @
 
 To add the subcommand [[config]] to the [[argparse]] parser, we must add a 
 subparser to the [[subparsers]] object.
 <<add [[config]] subcommand to [[subparsers]]>>=
+<<refuse a [[conf_path]] with parameters>>
 config_parser = subparsers.add_parser("config",
                                       help="<<[[config]] command doc>>")
 @
@@ -6669,15 +6692,18 @@ We can autocomplete the path since we can predict the possible values.
 The value to store can be anything, so only a setting that knows its 
 values can complete them (\cref{CompleteValue}).
 The completion must offer the paths of the file the command works on, so it 
-is a closure over [[conf_path]], like [[config_cmd]] itself; a callback that 
-always read the default file would complete from another program's file, or 
-from none, whenever [[conf_path]] is given.
-Typer finds the incomplete text by the annotation [[str]], so the closure is 
-a [[def]] rather than a [[lambda]].
+is a closure over [[conf_path]]; a callback that always read the default file 
+would complete from another program's file, or from none, whenever 
+[[conf_path]] is given.
+If [[conf_path]] is a function, the file depends on what the user has typed 
+so far, which is in the context (\cref{ConfigFileFunction}).
+Typer finds the incomplete text by the annotation [[str]], and the context by 
+its own, so the closure is a [[def]] rather than a [[lambda]].
 (See \cref{CompletePath} for [[complete_command_path]].)
 <<definitions for [[config_cmd]]>>=
-def complete_config_path(incomplete: str):
-  return complete_command_path(incomplete, conf_path, declared_settings())
+def complete_config_path(ctx: typer.Context, incomplete: str):
+  return complete_command_path(incomplete, typed_conf_path(ctx, conf_path),
+                               declared_settings())
 
 path_arg = typer.Argument(help=<<[[config]] path arg doc>>,
                           autocompletion=complete_config_path)
@@ -6767,7 +6793,7 @@ def config_argparse(args: argparse.Namespace):
   Calls the config command with the args from the command line.
   `args` is what the [[parser.parse_args()]] function returns.
   """
-  config_cmd(args.path, args.set, args.unset, args.list_settings)
+  config_cmd(conf_path, args.path, args.set, args.unset, args.list_settings)
 @
 
 The command stores a secret in the keyring and a mark in the file, shows 
@@ -7107,14 +7133,18 @@ It reads the file the same way as the command does, with
 Completion runs while the user is typing, so a file that cannot be read must 
 not end in a traceback in the middle of the command line; we offer nothing 
 instead, and the command itself reports the error when it is run.
+The same goes for a function that cannot choose the file, perhaps because the 
+user has not typed what it needs yet, whichever way it ends 
+(\cref{ConfigFileFunction}).
 <<helper functions>>=
-def complete_command_path(initial_path: str, conf_path: str = None,
+def complete_command_path(initial_path: str, conf_path: ConfPath = None,
                           settings: "Settings" = None):
   """
   Returns the paths starting with `initial_path` in the config file 
   `conf_path`, or in the default config file if `conf_path` is None, 
   followed by the names of the settings declared in `settings` that the file 
-  lacks. Returns no paths from the file if it cannot be read.
+  lacks. Returns no paths from the file if it cannot be read, or if 
+  `conf_path` is a function that fails to choose it.
 
   A path that a setting in `settings` declares is a pair of the path and 
   what the setting means; the others are strings.
@@ -7123,7 +7153,7 @@ def complete_command_path(initial_path: str, conf_path: str = None,
     conf = load_command_config(conf_path)
     paths = [path for path in complete_path(initial_path, conf)
              if not inside_keyring_mark(conf, path)]
-  except (ValueError, OSError):
+  except (ValueError, OSError, SystemExit, *TYPER_ENDINGS):
     paths = []
   <<add the declared names that start with [[initial_path]] to [[paths]]>>
   <<pair the declared paths with what they mean>>
@@ -7343,6 +7373,9 @@ path is parsed, in [[ctx.params]].
 (Bash does not complete after [[=]], which breaks its words, but Typer's 
 script for zsh passes the word whole.)
 So we take the path from either.
+In [[ctx.args]], the arguments that the function [[conf_path]] adds before the 
+path come first (\cref{ConfigFileFunction}), so we skip as many words as they 
+take.
 A value typed before the path has no setting to complete from: we offer 
 nothing.
 <<helper functions>>=
@@ -7351,7 +7384,13 @@ def command_line_path(ctx: typer.Context) -> str:
   Returns the path on the command line of `config` that the shell is 
   completing, or "" if there is none yet.
   """
-  return ctx.params.get("path") or (ctx.args[0] if ctx.args else "")
+  before = 0
+  for param in ctx.command.params:
+    if param.name == "path":
+      break
+    if param.param_type_name == "argument":
+      before += param.nargs
+  return ctx.params.get("path") or "".join(ctx.args[before:before + 1])
 @
 
 Let's verify that [[-s]] completes from the setting at the path, a family's 
@@ -7559,6 +7598,646 @@ Inside a quote both work, so a value with such characters completes best
 from an opened quote, [[-s "Bit]], as the documentation says.
 And when nothing is offered, Typer's script lets bash complete a file name 
 instead ([[complete -o default]]).
+
+\subsection{Choosing the file on the command line}\label{ConfigFileFunction}
+
+Some programs have several config files, and the command line says which one 
+is meant: one file per project, profile or workspace, or a global and a local 
+one, as git has.
+A path given when the command is added cannot express that, and neither can 
+[[set_conf_file]]: its function has no arguments, and it changes the file of 
+the whole program.
+Without help from us, such a program must copy the [[config]] command to add 
+a parameter to it, and the copy then misses our later corrections; that 
+happened in nytid, which has one file per course.
+
+So [[conf_path]] may be a function, whose parameters the command takes as its 
+own:
+\begin{minted}{python}
+def conf_for(
+    project: Annotated[str, typer.Argument(autocompletion=projects)],
+    use_global: Annotated[bool, typer.Option("--global/--local")] = False):
+  return global_file if use_global else project_file(project)
+
+typerconf.add_config_cmd(cli, conf_for)
+\end{minted}
+gives
+\begin{minted}{text}
+prog config PROJECT [PATH] [--global] [-s VALUE] ...
+\end{minted}
+We need not know what the parameters mean, only pass them on, so the design 
+is not tied to any one way of dividing a configuration into files.
+The alternative, to let each program write its own command around a function 
+of ours that does the work, would be less code here, but every program would 
+have to repeat our options, their help and their completion, and would miss 
+the options we add later.
+
+\subsubsection{Calling the function}
+
+By the time the file is needed, the function's parameters have been given 
+their values, by [[functools.partial]] below, so what remains is a function 
+without arguments, as for [[set_conf_file]].
+That is why [[load_command_config]] can treat all functions alike, and why a 
+function that has no parameters from the beginning works for [[argparse]] 
+too.
+As for [[set_conf_file]], [[None]] or an empty string means that the function 
+makes no choice.
+Nothing else does: a function that by mistake returns [[False]] should not 
+make the command change the default file.
+
+The function is the program's, so it can fail in ways we don't know of, and 
+we treat it as we treat a function that validates a setting 
+(\cref{SettingClass}).
+A [[ValueError]] is how it says that what the user gave is wrong, and an 
+[[OSError]] that a file is, so their messages are for the user as they are.
+Any other exception is probably a mistake in the program, and gets its kind 
+in the message as well.
+The exceptions by which Typer ends a program pass through, and with them 
+[[typer.BadParameter]], which makes Typer print a usage error.
+(Under [[argparse]] nothing catches them, so they are only for programs that 
+use Typer.)
+<<helper functions>>=
+def chosen_conf_path(conf_path: ConfPath):
+  """
+  Returns the file that `conf_path` gives: itself, or what it returns if it is 
+  a function, or None for the default file.
+
+  Raises ValueError, with a message for the user, if the function fails, 
+  except that OSError and Typer's own exceptions pass through.
+  """
+  if not callable(conf_path):
+    return conf_path
+  try:
+    chosen = conf_path()
+    return None if chosen is None else os.fspath(chosen) or None
+  except (ValueError, OSError, *TYPER_ENDINGS):
+    raise
+  except Exception as err:
+    raise ValueError(f"the config file cannot be chosen: "
+                     f"{type(err).__name__}: {err}") from err
+<<constants>>=
+TYPER_ENDINGS = (typer.BadParameter, typer.Exit, typer.Abort)
+@
+
+\subsubsection{Merging the parameters}
+
+Typer builds a command from the signature of a function.
+Python lets a function state another signature than the one it was defined 
+with, in [[__signature__]], and Typer reads the types from 
+[[__annotations__]] too.
+So a function that takes any keyword arguments can present the parameters of 
+two functions as its own, and Typer parses, converts, documents and completes 
+them all.
+We make the parameters keyword-only, since otherwise Python refuses one 
+without a default after one with, and Typer passes them by name anyway.
+
+A type may be written as a string inside another, as in 
+[[Optional["Stage"]]].
+Typer looks such a name up among the globals of the function, which it finds 
+as Python's [[typing.get_type_hints]] does, through [[__wrapped__]].
+So we point that to the function the parameters come from; otherwise the 
+name would be sought in this module.
+<<helper functions>>=
+def with_parameters(function: typing.Callable,
+                    params: typing.Iterable[inspect.Parameter],
+                    source: typing.Callable):
+  """
+  Returns `function`, which must accept any keyword arguments, after making 
+  `params` its signature. The names in their types are those of the module of 
+  `source`.
+  """
+  params = [param.replace(kind=inspect.Parameter.KEYWORD_ONLY)
+            for param in params]
+  function.__signature__ = inspect.Signature(params)
+  function.__annotations__ = {param.name: param.annotation for param in params
+                              if param.annotation is not param.empty}
+  function.__wrapped__ = defining_function(source)
+  return function
+
+def defining_function(function: typing.Callable) -> typing.Callable:
+  """
+  Returns the function that was defined with `def` or `lambda` for the 
+  callable `function`, which may be a `functools.partial` or an object with a 
+  method `__call__`.
+  """
+  while isinstance(function, functools.partial):
+    function = function.func
+  if hasattr(function, "__globals__") or hasattr(function, "__wrapped__"):
+    return function
+  return type(function).__call__
+@
+
+The parameters of the program's function are read with [[eval_str]], since 
+annotations that are strings, as all are in a module with 
+[[from __future__ import annotations]], mean something only in that module.
+A parameter that we cannot pass by name cannot become a parameter of the 
+command.
+The usual reason for one is a decorator that hides the signature of the 
+function it decorates, so we say so when the command is added, rather than 
+let Typer make an option called [[--kwargs]].
+
+Since we look at the parameters when the command is added, their types must 
+be defined by then, also those written as strings.
+Typer alone would not need them until the program runs, but then we could not 
+refuse a function before that either.
+<<helper functions>>=
+def file_function(conf_path: typing.Callable) -> typing.Callable:
+  """
+  Returns a function that Typer can make a command of, whatever kind of 
+  callable `conf_path` is, with the same parameters.
+
+  Raises TypeError if `conf_path` has a parameter that cannot be given by 
+  name.
+  """
+  params = inspect.signature(conf_path, eval_str=True).parameters.values()
+  for param in params:
+    if param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+      raise TypeError(f"conf_path: the parameter {param} cannot be given by "
+                      f"name, so the config command cannot take it")
+  return with_parameters(lambda **values: conf_path(**values), params,
+                         conf_path)
+@
+
+The command then takes the values that belong to the function out of those 
+that Typer gives it, and leaves the rest to [[config_cmd]].
+The names tell which are which.
+The function is not called here but by [[config_cmd]] when it loads the 
+config, after it has checked the rest of the command line, so that a mistake 
+there is reported first and without the function doing any work.
+<<helper functions>>=
+def config_command(config_cmd: typing.Callable,
+                   conf_path: ConfPath) -> typing.Callable:
+  """
+  Returns the function that Typer makes the config command of. It calls 
+  `config_cmd` with `conf_path` and the values from the command line. If 
+  `conf_path` is a function, its parameters come first on the command line 
+  and `config_cmd` gets it with their values filled in.
+
+  Raises ValueError or TypeError if the parameters of `conf_path` cannot be 
+  combined with those of the command.
+  """
+  _, *own = inspect.signature(config_cmd).parameters.values()
+  added = []
+  if callable(conf_path):
+    choose_file = file_function(conf_path)
+    check_added_params(
+      typer_command(choose_file).params,
+      typer_command(
+        with_parameters(lambda **values: None, own, config_cmd)).params)
+    added = inspect.signature(choose_file).parameters.values()
+
+  def command(**values):
+    chosen = conf_path
+    if callable(conf_path):
+      chosen = functools.partial(
+        conf_path, **{param.name: values.pop(param.name) for param in added})
+    config_cmd(chosen, **values)
+
+  command.__doc__ = config_cmd.__doc__
+  return with_parameters(command, [*added, *own],
+                         conf_path if callable(conf_path) else config_cmd)
+
+def typer_command(function: typing.Callable):
+  """
+  Returns the command that Typer makes of `function`.
+  """
+  cli = typer.Typer(add_completion=False)
+  cli.command(name="config")(function)
+  return typer.main.get_command(cli)
+@
+
+\subsubsection{Refusing what cannot be merged}
+
+Two parameters with the same name cannot both be passed on.
+Two options with the same flag are worse, since nothing complains.
+In Typer~0.29, with an option [[-s]] of the function's own, for a size say, 
+[[config -s A code]] left the size at its default and stored [[A]] at 
+[[code]]: the command changed the config where the user meant to choose a 
+file.
+
+An argument that may be left out, or that takes any number of words, comes 
+before the path, so it would take the path's word.
+With an optional project, [[config code]] would show the whole config of a 
+project called [[code]].
+The same goes for an argument with an environment variable, which the user 
+leaves out when the variable is set, although Typer calls it required.
+Such a parameter must be an option.
+
+We refuse them all when the command is added, where the program's first run 
+shows it, whatever the command line.
+We ask Typer for the parameters rather than read them from the signature, 
+since it is Typer that gives an option its flags when the program doesn't: a 
+Boolean [[settings]] gets [[--settings]] and [[--no-settings]].
+<<helper functions>>=
+def check_added_params(added: list, own: list):
+  """
+  Raises ValueError if the config command, whose Typer parameters are `own`, 
+  cannot also take the Typer parameters `added` before them.
+  """
+  def flags(param):
+    if param.param_type_name != "option":
+      return frozenset()
+    return {*param.opts, *param.secondary_opts}
+
+  names = {param.name for param in own}
+  own_flags = {"--help"}.union(*map(flags, own))
+  for param in added:
+    if param.name in names:
+      raise ValueError(f"conf_path: the config command has a parameter "
+                       f"{param.name} of its own; rename the function's")
+    if taken := flags(param) & own_flags:
+      raise ValueError(f"conf_path: the config command has an option "
+                       f"{', '.join(sorted(taken))} of its own; give the "
+                       f"function's {param.name} another")
+    if param.param_type_name == "argument" and (
+        not param.required or param.envvar or param.nargs < 1):
+      raise ValueError(f"conf_path: the argument {param.name} would take the "
+                       f"word meant for the path, since it can be left out or "
+                       f"takes any number of words; make it an option")
+@
+
+With [[argparse]] there are no signatures to merge.
+A program can add arguments to a parser itself, but we would have to 
+translate Typer's declarations to do it from the function, so there we accept 
+only a function without parameters.
+<<refuse a [[conf_path]] with parameters>>=
+if callable(conf_path) and (params := inspect.signature(conf_path).parameters):
+  raise TypeError(f"conf_path: under argparse the function cannot have "
+                  f"parameters, but it has {', '.join(params)}")
+@
+
+\subsubsection{Completing the path}
+
+While the user is typing, the command does not run, so Typer passes no values 
+to it.
+What has been parsed so far is in the context, but as Click has parsed it: 
+the last conversions, to a [[pathlib.Path]] or a list say, Typer does in the 
+function that it wraps around ours, where it also adds the context if we ask 
+for it.
+So we have Typer wrap the function alone and call that, with the values from 
+the context.
+Then the function gets the same values as when the command runs.
+
+A required parameter that is not there yet has no value to give the function.
+That happens for an option, which the user may give after the path.
+We must not call the function with [[None]] for it, since it might choose 
+some file anyway.
+The same goes for an option with a value that the command would refuse, a 
+word where a number belongs say: while completing, Click doesn't complain but 
+makes the value [[None]].
+We tell that from an option whose default is [[None]] by asking Click where 
+the value came from.
+Click's [[ParameterSource]] is not something we can import, since some 
+versions of Typer have a Click of their own, so we go by its name.
+<<helper functions>>=
+def typed_conf_path(ctx: typer.Context, conf_path: ConfPath) -> ConfPath:
+  """
+  Returns `conf_path`, or if that is a function, a function without arguments 
+  that calls it with the values typed so far, which are in `ctx`. That 
+  function raises ValueError if a required value has not been typed, or if a 
+  typed value is invalid.
+  """
+  if not callable(conf_path):
+    return conf_path
+  choose_file = typer_command(file_function(conf_path))
+
+  def choose_typed_file():
+    values = {param.name: ctx.params.get(param.name)
+              for param in choose_file.params}
+    for param in choose_file.params:
+      source = ctx.get_parameter_source(param.name)
+      given = source is not None and source.name != "DEFAULT"
+      if values[param.name] is None and (param.required or given):
+        raise ValueError(f"{param.name} is missing or invalid")
+    with ctx.scope(cleanup=False):
+      return choose_file.callback(**values)
+
+  return choose_typed_file
+@
+
+\subsubsection{Testing}
+
+Let's verify all this, starting with a program that has one file per project 
+and a global one.
+The function's parameters come first in the usage, and every operation of the 
+command works on the file they choose.
+We also want the function to be called when the command runs and not before, 
+so that a mistake in the command line is reported without it.
+<<test functions>>=
+@pytest.fixture
+def project_files(tmp_path):
+  files = tmp_path / "projects"
+  files.mkdir()
+  for name, conf in [("web", {"code": "W", "ladok": {"x": "1"}}),
+                     ("app", {"code": "A", "rooms": "r"}),
+                     ("global", {"code": "G", "editor": "vi"})]:
+    (files / f"{name}.json").write_text(json.dumps(conf))
+  return files
+
+def project_cli(files, calls=None, **options):
+  def names(incomplete: str):
+    return sorted(file.stem for file in files.iterdir())
+
+  def conf_for(project: Annotated[str, typer.Argument(
+                 autocompletion=names)],
+               use_global: Annotated[bool, typer.Option(
+                 "--global/--local", help="Which file.")] = False):
+    if calls is not None:
+      calls.append((project, use_global))
+    file = files / f"{'global' if use_global else project}.json"
+    if not file.exists():
+      raise ValueError(f"no such project: {project}")
+    return file
+
+  cli = typer.Typer()
+  add_config_cmd(cli, conf_for, **options)
+  return cli
+
+def test_conf_path_function(project_files, isolated_conf_file):
+  calls = []
+  cli = project_cli(project_files, calls)
+  assert calls == []
+
+  result = runner.invoke(cli, ["web", "code"])
+  assert (result.exit_code, result.stdout) == (0, "code = W\n")
+  result = runner.invoke(cli, ["web", "--global", "code"])
+  assert (result.exit_code, result.stdout) == (0, "code = G\n")
+  result = runner.invoke(cli, ["app"])
+  assert result.stdout == "code = A\nrooms = r\n"
+  assert calls == [("web", False), ("web", True), ("app", False)]
+
+  assert runner.invoke(cli, ["app", "code", "-s", "B"]).exit_code == 0
+  assert runner.invoke(cli, ["app", "rooms", "-u"]).exit_code == 0
+  assert json.loads((project_files / "app.json").read_text()) == {"code": "B"}
+  assert json.loads((project_files / "web.json").read_text())["code"] == "W"
+  assert not isolated_conf_file.exists()
+
+  calls.clear()
+  result = runner.invoke(cli, ["web", "-s", "x"])
+  assert (result.exit_code, result.stderr) == \
+    (2, "config: --set needs a path\n")
+  assert calls == []
+
+  help_text = runner.invoke(cli, ["--help"]).output
+  assert "Reads values from or writes values to the config." in help_text
+  for text in ["--global", "--local", "Which file.", "--set", "--unset"]:
+    assert text in help_text
+  assert [param.name for param in typer.main.get_command(cli).params
+          if param.param_type_name == "argument"] == ["project", "path"]
+
+def test_conf_path_function_with_settings(project_files):
+  own = Settings()
+  own.setting("codes", help="codes of the project")
+  own.setting("code")
+  own.setting("ladok.x")
+  cli = project_cli(project_files, settings=own, strict=True)
+  result = runner.invoke(cli, ["web", "cods", "-s", "x"])
+  assert result.exit_code == 2 and "codes" in result.stderr
+  result = runner.invoke(cli, ["web", "--settings"])
+  assert f"Configuration file: {project_files / 'web.json'}" in result.stdout
+  assert "code = W" in result.stdout
+@
+
+A function without parameters adds nothing to the command line, so it serves 
+both parsers, and [[None]] or an empty string from it means the default file.
+A plain path and [[None]] work as before, which the tests of the previous 
+sections check; here we add a [[pathlib.Path]].
+Under [[argparse]], a function with parameters is refused.
+<<test functions>>=
+def test_conf_path_function_without_parameters(tmp_path, isolated_conf_file,
+                                               capsys):
+  own = tmp_path / "own.json"
+  own.write_text(json.dumps({"x": "own"}))
+  isolated_conf_file.write_text(json.dumps({"x": "default"}))
+  chosen = own
+  for run in config_cmd_runners(capsys, out=True, conf_path=lambda: chosen):
+    for chosen, value in [(own, "own"), (str(own), "own"),
+                          (None, "default"), ("", "default")]:
+      assert run(["x"]) == (0, f"x = {value}\n", "")
+  for run in config_cmd_runners(capsys, out=True, conf_path=own):
+    assert run(["x"]) == (0, "x = own\n", "")
+
+def test_conf_path_function_with_parameters_in_argparse():
+  parser = argparse.ArgumentParser()
+  with pytest.raises(TypeError, match="project"):
+    add_config_cmd(parser.add_subparsers(), lambda project: project)
+@
+
+The parameters are whatever Typer accepts: converted types, lists, the older 
+style with the default as [[typer.Option(...)]], none annotated, annotations 
+written as strings, and the context.
+Whatever they are, completing the path must call the function with the same 
+values as running the command does, so we compare the two.
+The three functions with a type written as a string inside another use 
+different types, since Python caches such a type and would resolve it in the 
+later ones thanks to the first.
+<<test functions>>=
+class Stage(str, enum.Enum):
+  dev = "dev"
+  prod = "prod"
+
+def test_conf_path_function_gets_the_same_values_in_completion(
+    project_files):
+  file = project_files / "web.json"
+  calls = []
+  def record(*values):
+    calls.append(values)
+    return file
+  def typed(stage: Annotated[Stage, typer.Option()] = Stage.dev,
+            root: Annotated[pathlib.Path, typer.Option()] = pathlib.Path("."),
+            tags: Annotated[typing.List[str], typer.Option("--tag")] = [],
+            level: Annotated[int, typer.Option()] = 1):
+    return record(stage, root, tags, level)
+  def old_style(project: str = typer.Argument(...),
+                level: int = typer.Option(1, "--level")):
+    return record(project, level)
+  def bare(project, level: int = 1):
+    return record(project, level)
+  def strings(project: "str", stage: "Stage" = Stage.dev):
+    return record(project, stage)
+  def forward(stage: typing.Optional["Stage"] = None):
+    return record(stage)
+  def forward_list(stages: typing.List["Stage"] = typer.Option([], "--stage")):
+    return record(stages)
+  class Chooser:
+    def __call__(self, stages: typing.Tuple["Stage", "Stage"] =
+                         typer.Option(..., "--stage")):
+      return record(stages)
+  def pair(pair: Annotated[typing.Tuple[str, int], typer.Argument()]):
+    return record(pair)
+  for conf_for, words, values in [
+      (typed, [], (Stage.dev, pathlib.Path("."), [], 1)),
+      (typed, ["--stage", "prod", "--root", "/r", "--tag", "a", "--tag", "b",
+               "--level", "3"],
+       (Stage.prod, pathlib.Path("/r"), ["a", "b"], 3)),
+      (old_style, ["p", "--level", "2"], ("p", 2)),
+      (bare, ["p"], ("p", 1)),
+      (functools.partial(bare, level=4), ["p"], ("p", 4)),
+      (strings, ["p", "--stage", "prod"], ("p", Stage.prod)),
+      (forward, [], (None,)),
+      (forward, ["--stage", "prod"], (Stage.prod,)),
+      (functools.partial(forward_list), ["--stage", "prod"], ([Stage.prod],)),
+      (Chooser(), ["--stage", "prod", "dev"], ((Stage.prod, Stage.dev),)),
+      (pair, ["p", "2"], (("p", 2),))]:
+    cli = typer.Typer()
+    add_config_cmd(cli, conf_for)
+    calls.clear()
+    result = runner.invoke(cli, [*words, "code"])
+    assert (result.exit_code, result.stdout) == (0, "code = W\n"), words
+    assert bash_completions(cli, [*words, "co"]) == ["code"]
+    assert calls == [values, values]
+    assert [type(value) for value in calls[0]] == \
+      [type(value) for value in calls[1]]
+@
+
+With the context, the function reaches the options of the program itself, 
+such as a [[--profile]] that the user gives before [[config]].
+It must read them from [[ctx.parent.params]] and not from [[ctx.obj]], since 
+the program's callback, which would set that, doesn't run while completing.
+<<test functions>>=
+def test_conf_path_function_gets_the_context(project_files):
+  cli = typer.Typer()
+  @cli.callback()
+  def main(profile: Annotated[str, typer.Option()] = "web"):
+    pass
+  def conf_for(ctx: typer.Context):
+    return project_files / f"{ctx.parent.params['profile']}.json"
+  add_config_cmd(cli, conf_for)
+  assert runner.invoke(cli, ["config", "code"]).stdout == "code = W\n"
+  assert runner.invoke(cli, ["--profile", "app", "config", "code"]).stdout == \
+    "code = A\n"
+  assert bash_completions(cli, ["config", "l"]) == ["ladok", "ladok.x"]
+  assert bash_completions(cli, ["--profile", "app", "config", "r"]) == \
+    ["rooms"]
+@
+
+Completion offers the function's own values, the paths of the file it 
+chooses, wherever its options are on the line, and the values of a setting.
+Without a file, only the declared settings are left to offer.
+<<test functions>>=
+def test_conf_path_function_completion(project_files, isolated_conf_file):
+  isolated_conf_file.write_text(json.dumps({"code": "D", "cdefault": 1}))
+  setting("colour", complete=lambda incomplete: ["red", "green"])
+  cli = project_cli(project_files)
+  assert bash_completions(cli, ["w"]) == ["web"]
+  assert bash_completions(cli, ["web", "l"]) == ["ladok", "ladok.x"]
+  assert bash_completions(cli, ["web", "--global", "e"]) == ["editor"]
+  assert bash_completions(cli, ["--global", "web", "e"]) == ["editor"]
+  assert bash_completions(cli, ["nosuch", "c"]) == ["colour"]
+  for words in [["web", "colour"], ["--global", "web", "colour"],
+                ["web", "colour", "-s", "red"]]:
+    assert bash_completions(cli, [*words, "-s", "g"]) == ["green"]
+  assert bash_completions(cli, ["colour", "-s", "g"]) == []
+  assert '"green"' in zsh_completions(cli, "prog web colour --set=g")
+
+  def required(project: Annotated[str, typer.Option()],
+               pair: Annotated[typing.Tuple[str, str], typer.Argument()]):
+    return project_files / f"{project or 'global'}.json"
+  cli = typer.Typer()
+  add_config_cmd(cli, required)
+  assert bash_completions(cli, ["a", "b", "c"]) == ["colour"]
+  assert bash_completions(cli, ["--project", "web", "a", "b", "c"]) == \
+    ["code", "colour"]
+  assert bash_completions(cli, ["a", "b", "colour", "-s", "g"]) == ["green"]
+@
+
+An option with a value that the command would refuse gives no file either.
+<<test functions>>=
+def test_conf_path_function_completion_after_invalid_value(project_files):
+  setting("colour")
+  def refuse(value: str):
+    if value == "bad":
+      raise typer.BadParameter("bad project")
+    return value
+  def conf_for(level: Annotated[int, typer.Option()] = 1,
+               stage: Annotated[Stage, typer.Option()] = Stage.dev,
+               project: Annotated[str, typer.Option(callback=refuse)] = "web"):
+    good = level and stage and project
+    return project_files / f"{'web' if good else 'global'}.json"
+  cli = typer.Typer()
+  add_config_cmd(cli, conf_for)
+  assert bash_completions(cli, ["--level", "2", "c"]) == ["code", "colour"]
+  for words in [["--level", "x"], ["--stage", "x"], ["--project", "bad"]]:
+    assert runner.invoke(cli, [*words, "code"]).exit_code == 2
+    assert bash_completions(cli, [*words, "c"]) == ["colour"]
+@
+
+A function that fails gives one line and exit status~1, or a usage error if 
+it raises [[typer.BadParameter]], and [[typer.Exit]] and [[typer.Abort]] end 
+the program as they do elsewhere.
+None of them disturbs the completion, nor does [[sys.exit]].
+<<test functions>>=
+def test_conf_path_function_that_fails(isolated_conf_file, capsys):
+  setting("email")
+  def failing(error):
+    def conf_for(project: str):
+      raise error
+    cli = typer.Typer()
+    add_config_cmd(cli, conf_for)
+    return cli
+  for error, status, message in [
+      (ValueError("no such project"), 1, "config: no such project\n"),
+      (PermissionError("not yours"), 1, "config: not yours\n"),
+      (KeyError("p"), 1,
+       "config: the config file cannot be chosen: KeyError: 'p'\n"),
+      (typer.Exit(3), 3, ""),
+      (SystemExit(4), 4, "")]:
+    result = runner.invoke(failing(error), ["p", "x"])
+    assert (result.exit_code, result.stderr) == (status, message)
+    assert bash_completions(failing(error), ["p", "e"]) == ["email"]
+  result = runner.invoke(failing(typer.BadParameter("no such p")), ["p", "x"])
+  assert result.exit_code == 2 and "no such p" in result.stderr
+  result = runner.invoke(failing(typer.Abort()), ["p", "x"])
+  assert result.exit_code == 1 and "cannot be chosen" not in result.stderr
+  for error in [typer.BadParameter("no such p"), typer.Abort()]:
+    assert bash_completions(failing(error), ["p", "e"]) == ["email"]
+
+  for run in config_cmd_runners(capsys, conf_path=lambda: 1 / 0):
+    assert run(["x"]) == (1, "config: the config file cannot be chosen: "
+                             "ZeroDivisionError: division by zero\n")
+  for mistake in [{"x": 1}, False, 0, []]:
+    for run in config_cmd_runners(capsys, conf_path=lambda: mistake):
+      status, message = run(["x", "-s", "1"])
+      assert status == 1
+      assert message.startswith(
+        "config: the config file cannot be chosen: TypeError: ")
+  assert not isolated_conf_file.exists()
+@
+
+Finally, the functions that cannot be merged are refused when the command is 
+added.
+<<test functions>>=
+def test_conf_path_function_refused():
+  def path(path: str): pass
+  def unset(unset: Annotated[bool, typer.Option("--clear")] = False): pass
+  def short(size: Annotated[str, typer.Option("-s", "--size")] = "x"): pass
+  def off(on: Annotated[bool, typer.Option("--on/--unset")] = True): pass
+  def derived(settings: bool = False): pass
+  def help_option(topic: Annotated[str, typer.Option("--help")] = ""): pass
+  def optional(project: Annotated[str, typer.Argument()] = "web"): pass
+  def variable(project: Annotated[str, typer.Argument(envvar="P")]): pass
+  def several(projects: Annotated[typing.List[str], typer.Argument()]): pass
+  for conf_for, named in [(path, "a parameter path of its own"),
+                          (unset, "a parameter unset of its own"),
+                          (short, "an option -s of its own"),
+                          (off, "an option --unset of its own"),
+                          (derived, "an option --settings of its own"),
+                          (help_option, "an option --help of its own"),
+                          (optional, "the argument project would take"),
+                          (variable, "the argument project would take"),
+                          (several, "the argument projects would take")]:
+    with pytest.raises(ValueError, match=named):
+      add_config_cmd(typer.Typer(), conf_for)
+  for conf_for, named in [(lambda project, /: None, "project"),
+                          (lambda *args: None, "args"),
+                          (lambda **kwargs: None, "kwargs")]:
+    with pytest.raises(TypeError, match=named):
+      add_config_cmd(typer.Typer(), conf_for)
+<<test imports>>=
+import enum
+import functools
+import pathlib
+@
 
 \subsection{Printing the config}
 
